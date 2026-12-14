@@ -79,6 +79,11 @@ PostgreSQL model, constraint, and migration tests (`backend/tests/test_postgres_
 - Run offline unit tests only: `pytest backend/tests -m "not postgres" -v`.
 - Run PostgreSQL integration tests: `pytest backend/tests -m postgres -v`.
 
+Milestone 2 auth, RBAC, API, and concurrency coverage (`backend/tests/test_auth_unit.py`, `backend/tests/test_postgres_api_integration.py`, `frontend/tests/App.test.tsx`):
+- Unit tests verify Argon2id hashing, JWT signing/expiry/tamper rejection, sliding-window login rate limiting, `bootstrap_admin` env validation, and OpenAPI v1 route coverage.
+- PostgreSQL integration tests verify against a dedicated local `careops_ai_api_test` DB (refusing Neon/SSL): `bootstrap-admin` CLI idempotency, login/logout session revocation, `429` login rate limiting, role permissions (`admin`/`coordinator`/`researcher`), cross-agency `404` isolation, optimistic concurrency `409` conflicts, transactional shift cancellation + `Idempotency-Key` replay/`409 IDEMPOTENCY_CONFLICT`, 2-thread concurrent idempotent cancellation & concurrent `PATCH` version races, archival preserving `shift_events`, and transaction rollback.
+- Frontend Vitest suite (`frontend/tests/App.test.tsx`) verifies login form, authenticated agency/role/live counts display, `401` expired-session clearing, and sign-out.
+
 ## 5. Acceptance test: primary workflow
 
 Given:

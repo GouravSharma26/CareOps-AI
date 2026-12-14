@@ -29,12 +29,11 @@ Acceptance: repeatable/concurrent seed, clean empty-DB migration, and domain/Pos
 - Ensure `EventRepository` exposes only append and read operations while preserving caregiver/shift archival and `RESTRICT` foreign keys.
 Acceptance: direct SQL and ORM `UPDATE`/`DELETE` on `shift_events` fail at the PostgreSQL trigger level; `0002 -> 0003 -> 0002 -> 0003` passes.
 
-## Milestone 2 — Core API
-- CRUD for shifts, caregivers, availability.
-- Cancellation event endpoint.
-- Auth and agency scoping.
-- Idempotency.
-Acceptance: API integration tests and OpenAPI contract.
+## Milestone 2 — Core operational APIs (Completed)
+- Added `users`, `user_sessions`, and `idempotency_records` via Alembic `0004_add_users_sessions_and_idempotency`.
+- Implemented Argon2id password hashing, HS256 JWT + DB-backed session revocation, login rate limiting (`429`), RBAC (`admin`, `coordinator`, `researcher`), and explicit `python -m app.cli.bootstrap_admin` CLI.
+- Delivered agency-scoped REST modules (`/auth`, `/users`, `/agencies/me`, `/clients`, `/caregivers`, `/skills`, `/caregivers/{id}/credentials`, `/caregivers/{id}/availability`, `/availability/{id}`, `/shifts`, `/shifts/{id}/cancel`, `/shifts/{id}/archive`, `/shifts/{id}/events`, `/events/{id}`) with optimistic concurrency (`409`), `Idempotency-Key` concurrency/conflict safety, and a minimal React auth shell.
+Acceptance: unit + PostgreSQL API integration tests, OpenAPI contract checks, and frontend Vitest/build checks pass.
 
 ## Milestone 3 — Deterministic recovery services
 - Candidate retrieval.

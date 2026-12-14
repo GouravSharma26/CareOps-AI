@@ -57,6 +57,20 @@ The first end-to-end vertical slice is the priority. Secondary documentation and
   .\.venv\Scripts\python.exe -m app.simulation.seed --profile small --seed 42
   .\.venv\Scripts\python.exe -m app.simulation.seed --profile eval --seed 42
   ```
+- **Bootstrap initial agency administrator (Milestone 2, reads explicit env vars):**
+  ```powershell
+  $env:BOOTSTRAP_ADMIN_EMAIL="admin@northstar.synthetic"
+  $env:BOOTSTRAP_ADMIN_PASSWORD="<12+-char-local-password>"
+  $env:BOOTSTRAP_ADMIN_NAME="Northstar Admin"
+  $env:BOOTSTRAP_ADMIN_AGENCY_SLUG="northstar-home-care"
+  $env:BOOTSTRAP_ADMIN_AGENCY_NAME="Northstar Home Care"
+  .\.venv\Scripts\python.exe -m app.cli.bootstrap_admin
+  ```
+- **Run backend API locally & frontend auth shell:**
+  ```powershell
+  .\.venv\Scripts\uvicorn.exe app.main:app --app-dir backend --reload --port 8000
+  cd frontend; npm run dev
+  ```
 - **Lint, typecheck, and run unit + PostgreSQL integration tests:**
   ```powershell
   .\.venv\Scripts\ruff.exe check backend
@@ -65,3 +79,4 @@ The first end-to-end vertical slice is the priority. Secondary documentation and
   .\.venv\Scripts\pytest.exe backend/tests -v
   ```
 - **Unit tests only (no PostgreSQL required):** `.\.venv\Scripts\pytest.exe backend/tests -m "not postgres" -v`
+- **Frontend checks:** `cd frontend; npm run typecheck; npm run lint; npm run test; npm run build`

@@ -93,4 +93,15 @@ Record significant decisions here. Each ADR should include: context, options, de
 **Status:** Accepted (Milestone 1.1)
 **Date:** 2026-12-14
 
+## ADR-013 — Agency-Scoped JWT/Session Auth, RBAC, Optimistic Concurrency, and HTTP Idempotency
+**Context:** Milestone 2 requires authenticated operational APIs connected to PostgreSQL without introducing paid auth providers or trusting client-supplied tenant IDs.
+**Options:**
+1. Stateless JWTs without session revocation and route-level agency parameters.
+2. Short-lived HS256 JWTs (`AUTH_ACCESS_TOKEN_EXPIRE_MINUTES=30`) validated against PostgreSQL `user_sessions`, Argon2id password hashes (`argon2-cffi`), three explicit roles (`admin`, `coordinator`, `researcher`), explicit `bootstrap_admin` CLI provisioning (no public signup/default password), row-locked optimistic `version` checks, and `idempotency_records` + PostgreSQL `pg_advisory_xact_lock` for transactional shift cancellations.
+**Decision:** Implement Option 2 in Alembic `0004`, `AuthService`, `OperationalService`, and `CancellationService`.
+**Rationale:** Supports immediate session revocation on logout/deactivation, prevents cross-tenant leakage (`404` across agencies), serializes concurrent duplicate cancellation keys cleanly without `500` race failures, and keeps all credentials self-contained and synthetic-friendly.
+**Consequences:** Login rate limiting uses an in-process sliding window in Milestone 2; multi-worker production deployments will migrate rate-limit counters to Redis alongside Milestone 7 background workers.
+**Status:** Accepted (Milestone 2)
+**Date:** 2026-12-14
+
 Add future ADRs; do not silently change these decisions.

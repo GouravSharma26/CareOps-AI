@@ -22,3 +22,5 @@
 | Integration test DB recreation | Accidental reset of remote DB | Integration harness strictly rejects Neon/SSL or non-local hosts |
 | Concurrent seed race / silent drift | Duplicate seed error or mismatched dataset | `pg_advisory_xact_lock`, `ON CONFLICT DO NOTHING`, and `seed_runs` checksum/config validation |
 | Deleting entities with audit events | Lost immutable event trail | `ON DELETE RESTRICT` on `shift_events` and soft-status lifecycle (`inactive`/`archived`) |
+| Single-process login rate limiter | Per-worker counter in multi-replica API | Acceptable for local/single-worker Milestone 2; move sliding window to Redis when enabling multi-worker scaling |
+| Concurrent idempotent cancel/update races | Duplicate events or stale overwrites | `pg_advisory_xact_lock` + `idempotency_records` SHA-256 request verification + `SELECT ... FOR UPDATE` version checks |

@@ -9,13 +9,14 @@
 
 The default project must contain synthetic data only.
 
-## 2. Authentication and authorization
+## 2. Authentication and authorization (Implemented in Milestone 2)
 
-- Use a maintained authentication approach.
-- Hash passwords with a modern password hashing algorithm if local auth is implemented.
-- Enforce role-based access control.
-- Roles: `admin`, `coordinator`, `researcher`, `read_only`.
-- Verify agency/tenant scope on every resource access.
+- Use JWT (`HS256`) short-lived access tokens (`AUTH_ACCESS_TOKEN_EXPIRE_MINUTES`) backed by server-side `user_sessions` revocation/expiry validation in PostgreSQL.
+- Hash passwords exclusively with Argon2id (`argon2-cffi`); never store plaintext passwords or expose `password_hash` in schemas/logs.
+- Enforce role-based access control via FastAPI dependencies (`admin`, `coordinator`, `researcher`).
+- Disable public self-registration; provision initial agency administrators only via explicit `python -m app.cli.bootstrap_admin` reading `BOOTSTRAP_ADMIN_*` environment variables (minimum 12-character password, no fixed default password).
+- Verify agency/tenant scope solely from the authenticated server session/JWT (`principal.agency_id`), ignoring any `agency_id` supplied by clients.
+- Apply sliding-window login rate limiting (`429 RATE_LIMITED`) and revoke active user sessions immediately on `/auth/logout` or user deactivation.
 - Never rely only on frontend route protection.
 
 ## 3. Secrets
