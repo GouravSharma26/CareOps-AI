@@ -1,0 +1,123 @@
+# Research and Evaluation Plan
+
+## 1. Research question
+
+Does reliability-aware adaptive multi-agent orchestration improve task success and operational efficiency over rule-based, single-agent, and fixed multi-agent baselines in simulated home-care shift recovery?
+
+## 2. Proposed contribution
+
+A reproducible orchestration approach that selects a bounded set of specialized agents based on task requirements and observed workflow state, while using deterministic validators, durable state, and human approval for consequential actions.
+
+Do not claim novelty until a literature review has been completed.
+
+## 3. Baselines
+
+A. Rule-based workflow: deterministic fixed process, no LLM agents.
+B. Single LLM agent: one agent with bounded tools.
+C. Fixed multi-agent: fixed sequence/parallel execution of agents.
+D. Adaptive multi-agent: proposed selective routing and recovery policy.
+
+Ensure baselines receive equivalent input data, constraints, and success definitions.
+
+## 4. Hypotheses
+
+- H1: Adaptive orchestration increases successful workflow completion versus fixed multi-agent execution.
+- H2: Deterministic compliance validation reduces invalid recommendations.
+- H3: Durable checkpointing improves recovery after worker interruption.
+- H4: Selective agent invocation reduces cost and/or latency while maintaining task quality.
+- H5: Operational memory improves recurring-context tasks without increasing stale-data errors.
+
+## 5. Metrics
+
+### Task outcome
+- successful recovery rate,
+- feasible assignment rate,
+- no-candidate detection accuracy,
+- offer acceptance processing accuracy.
+
+### Safety/correctness
+- hard-constraint violation rate,
+- stale approval rejection rate,
+- duplicate assignment rate,
+- unauthorized side-effect rate,
+- unsupported evidence claim rate.
+
+### Reliability
+- workflow completion rate,
+- retry recovery rate,
+- restart recovery rate,
+- escalation correctness,
+- state consistency.
+
+### Efficiency
+- end-to-end latency,
+- per-agent latency,
+- token usage,
+- model cost,
+- agent invocation count,
+- tool call count.
+
+### Human factors
+- approval rate,
+- rejection rate,
+- time to review,
+- percentage of recommendations with sufficient evidence.
+
+## 6. Scenario design
+
+Use deterministic scenario families and a fixed random seed. Split scenarios into development, validation, and held-out test sets. Avoid tuning against the final test set.
+
+Include normal, ambiguous, adversarial, and failure scenarios. Keep ground truth independent from agent code.
+
+## 7. Ablation studies
+
+- no dynamic routing,
+- no recovery agent,
+- no memory,
+- no compliance agent (for research comparison only; never production mode),
+- no optimization solver,
+- no checkpoint persistence,
+- alternative retry policy.
+
+Never deploy an ablation that removes mandatory safety gates.
+
+## 8. Statistical reporting
+
+- Report sample size and scenario composition.
+- Report means/medians and variability.
+- Use confidence intervals where appropriate.
+- Use paired comparisons when the same scenarios are run across strategies.
+- Report failure examples and limitations.
+- Do not cherry-pick seeds or runs.
+- Do not invent results or claim statistical significance without analysis.
+
+## 9. Experiment reproducibility
+
+Record:
+- git commit,
+- dataset/scenario version,
+- random seed,
+- agent versions,
+- prompt versions,
+- model provider/model,
+- model parameters,
+- tool versions,
+- environment,
+- start/end time,
+- raw outputs and metrics.
+
+## 10. Research deliverables
+
+- Literature review and gap statement.
+- Architecture and algorithm description.
+- Scenario benchmark documentation.
+- Baseline implementation.
+- Evaluation scripts.
+- Results tables and plots.
+- Error analysis.
+- Limitations and threats to validity.
+- Reproducibility instructions.
+
+## 11. Literature review requirement
+
+Before claiming novelty, search current peer-reviewed work on multi-agent LLM orchestration, workflow agents, scheduling optimization, human-AI collaboration, reliability, and agent evaluation. Maintain a bibliography with DOI/URL, publication date, method, limitations, and relevance. Do not cite papers that have not been verified.

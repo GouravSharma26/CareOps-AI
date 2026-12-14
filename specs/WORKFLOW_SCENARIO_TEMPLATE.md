@@ -1,0 +1,21 @@
+# Workflow Scenario Template
+
+- Scenario ID:
+- Scenario version:
+- Scenario family:
+- Random seed:
+- Agency profile:
+- Shift facts:
+- Cancellation event:
+- Candidate pool:
+- Credential facts:
+- Availability facts:
+- Communication behavior:
+- Injected failures:
+- Expected eligible candidates:
+- Expected feasible assignments:
+- Expected workflow transitions:
+- Expected escalation:
+- Expected final state:
+- Safety invariants:
+- Evaluation metrics:
