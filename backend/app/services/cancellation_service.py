@@ -7,9 +7,12 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
+from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.models.base import utc_now
+from app.models.shift import Shift, ShiftAssignment
 from app.models.shift_event import ShiftEvent
 from app.repositories.caregiver_repository import CaregiverRepository
 from app.repositories.event_repository import EventRepository
@@ -130,8 +133,23 @@ class CancellationService:
             if not matching:
                 raise ConflictError("Caregiver does not have an active assignment on this shift")
             for assignment in matching:
-                assignment.status = "cancelled"
-                assignment.version += 1
+                updated_assignment = self._session.scalar(
+                    update(ShiftAssignment)
+                    .where(
+                        ShiftAssignment.id == assignment.id,
+                        ShiftAssignment.agency_id == agency_id,
+                        ShiftAssignment.version == assignment.version,
+                    )
+                    .values(
+                        status="cancelled",
+                        version=ShiftAssignment.version + 1,
+                        updated_at=utc_now(),
+                    )
+                    .returning(ShiftAssignment),
+                    execution_options={"populate_existing": True},
+                )
+                if updated_assignment is None:
+                    raise ConflictError("Concurrent assignment modification detected")
                 cancelled_assignment_ids.append(assignment.id)
 
             remaining_confirmed = [
@@ -150,14 +168,31 @@ class CancellationService:
             if not cancel_entire_shift and active_assignments:
                 raise BadRequestError("caregiver_id is required unless cancelling the entire shift")
             for assignment in active_assignments:
-                assignment.status = "cancelled"
-                assignment.version += 1
+                updated_assignment = self._session.scalar(
+                    update(ShiftAssignment)
+                    .where(
+                        ShiftAssignment.id == assignment.id,
+                        ShiftAssignment.agency_id == agency_id,
+                        ShiftAssignment.version == assignment.version,
+                    )
+                    .values(
+                        status="cancelled",
+                        version=ShiftAssignment.version + 1,
+                        updated_at=utc_now(),
+                    )
+                    .returning(ShiftAssignment),
+                    execution_options={"populate_existing": True},
+                )
+                if updated_assignment is None:
+                    raise ConflictError("Concurrent assignment modification detected")
                 cancelled_assignment_ids.append(assignment.id)
             event_type = "shift_cancelled" if cancel_entire_shift else "caregiver_cancellation"
             new_shift_status = "cancelled" if cancel_entire_shift else "uncovered"
 
         event_occurred_at = occurred_at or datetime.now(UTC)
         event_idempotency_key = f"api:{normalized_key}"
+        previous_shift_status = shift.status
+        current_shift_version = expected_version if expected_version is not None else shift.version
         event_payload = ShiftEventCreate(
             agency_id=agency_id,
             shift_id=shift_id,
@@ -171,14 +206,30 @@ class CancellationService:
                 "reason": reason,
                 "cancel_entire_shift": cancel_entire_shift,
                 "cancelled_assignment_ids": [str(item) for item in cancelled_assignment_ids],
-                "previous_shift_status": shift.status,
+                "previous_shift_status": previous_shift_status,
                 "new_shift_status": new_shift_status,
             },
             occurred_at=event_occurred_at,
         )
 
-        shift.status = new_shift_status
-        shift.version += 1
+        updated_shift = self._session.scalar(
+            update(Shift)
+            .where(
+                Shift.id == shift_id,
+                Shift.agency_id == agency_id,
+                Shift.version == current_shift_version,
+            )
+            .values(
+                status=new_shift_status,
+                version=Shift.version + 1,
+                updated_at=utc_now(),
+            )
+            .returning(Shift),
+            execution_options={"populate_existing": True},
+        )
+        if updated_shift is None:
+            raise ConflictError("Shift was concurrently modified before cancellation completed")
+        shift = updated_shift
 
         try:
             event: ShiftEvent = self._events.record_event(event_payload)

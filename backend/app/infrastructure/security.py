@@ -1,5 +1,7 @@
-"""Argon2id password hashing and short-lived HS256 JWT token utilities."""
+"""Argon2id password hashing, JWT iss/aud verification, and session-bound CSRF utilities."""
 
+import hashlib
+import hmac
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -40,7 +42,7 @@ def create_access_token(
     settings: Settings,
     expires_delta: timedelta | None = None,
 ) -> tuple[str, datetime]:
-    """Create a signed short-lived JWT access token bound to a DB session JTI."""
+    """Create a signed short-lived JWT access token with iss/aud claims and DB session JTI."""
     now = datetime.now(UTC)
     ttl = expires_delta or timedelta(minutes=settings.auth_access_token_expire_minutes)
     expires_at = now + ttl
@@ -49,6 +51,8 @@ def create_access_token(
         "agency_id": str(agency_id),
         "role": role,
         "jti": token_jti,
+        "iss": settings.auth_jwt_issuer,
+        "aud": settings.auth_jwt_audience,
         "iat": int(now.timestamp()),
         "exp": int(expires_at.timestamp()),
     }
@@ -61,13 +65,15 @@ def create_access_token(
 
 
 def decode_access_token(token: str, *, settings: Settings) -> dict[str, Any]:
-    """Decode and validate a JWT access token, raising UnauthorizedError on failure."""
+    """Decode and validate JWT signature, expiry, issuer, audience, and required claims."""
     try:
         payload = jwt.decode(
             token,
             settings.auth_secret_key.get_secret_value(),
             algorithms=["HS256"],
-            options={"require": ["sub", "agency_id", "role", "jti", "exp", "iat"]},
+            issuer=settings.auth_jwt_issuer,
+            audience=settings.auth_jwt_audience,
+            options={"require": ["sub", "agency_id", "role", "jti", "exp", "iat", "iss", "aud"]},
         )
     except jwt.ExpiredSignatureError as exc:
         raise UnauthorizedError("Session token has expired") from exc
@@ -77,3 +83,25 @@ def decode_access_token(token: str, *, settings: Settings) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise UnauthorizedError("Invalid authentication token payload")
     return payload
+
+
+def create_csrf_token(*, token_jti: str, settings: Settings) -> str:
+    """Derive a session-bound HMAC-SHA256 CSRF token for cookie-authenticated requests."""
+    secret = settings.auth_secret_key.get_secret_value().encode("utf-8")
+    return hmac.new(secret, f"csrf:{token_jti}".encode(), hashlib.sha256).hexdigest()
+
+
+def verify_csrf_token(
+    *,
+    header_token: str | None,
+    cookie_token: str | None,
+    token_jti: str,
+    settings: Settings,
+) -> bool:
+    """Validate CSRF header against both expected session HMAC and double-submit CSRF cookie."""
+    if not header_token or not cookie_token:
+        return False
+    expected = create_csrf_token(token_jti=token_jti, settings=settings)
+    return hmac.compare_digest(header_token, expected) and hmac.compare_digest(
+        header_token, cookie_token
+    )

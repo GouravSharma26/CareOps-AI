@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, func, or_, select
+from sqlalchemy import ColumnElement, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.models.availability import CaregiverAvailability
@@ -207,8 +207,9 @@ class CaregiverRepository:
         agency_id: UUID,
         credential_id: UUID,
         payload: CredentialInvalidate,
+        expected_version: int | None = None,
     ) -> Credential | None:
-        """Mark an agency-scoped credential invalid/revoked/expired."""
+        """Mark an agency-scoped credential invalid/revoked/expired via conditional update."""
         stmt = select(Credential).where(
             Credential.id == credential_id,
             Credential.agency_id == agency_id,
@@ -216,12 +217,25 @@ class CaregiverRepository:
         cred = self._session.scalar(stmt)
         if cred is None:
             return None
-        cred.status = payload.status
-        cred.invalidated_at = payload.invalidated_at
-        cred.invalidation_reason = payload.invalidation_reason
-        cred.version += 1
+        target_version = expected_version if expected_version is not None else cred.version
+        updated = self._session.scalar(
+            update(Credential)
+            .where(
+                Credential.id == credential_id,
+                Credential.agency_id == agency_id,
+                Credential.version == target_version,
+            )
+            .values(
+                status=payload.status,
+                invalidated_at=payload.invalidated_at,
+                invalidation_reason=payload.invalidation_reason,
+                version=Credential.version + 1,
+            )
+            .returning(Credential),
+            execution_options={"populate_existing": True},
+        )
         self._session.flush()
-        return cred
+        return updated
 
     def list_valid_credentials(
         self, *, agency_id: UUID, caregiver_id: UUID, as_of: datetime

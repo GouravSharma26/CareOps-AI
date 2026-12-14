@@ -17,6 +17,7 @@ class LoginRequest(BaseModel):
 
     email: str = Field(min_length=5, max_length=254)
     password: str = Field(min_length=1, max_length=256)
+    delivery_mode: Literal["cookie", "bearer"] = "cookie"
 
 
 class AuthenticatedUserRead(BaseModel):
@@ -31,14 +32,16 @@ class AuthenticatedUserRead(BaseModel):
     role: UserRole
     status: str
     session_id: UUID
+    csrf_token: str | None = None
 
 
 class LoginResponse(BaseModel):
-    """Access token and user context returned after login."""
+    """Session/CSRF context returned after login (JWT omitted for browser cookie logins)."""
 
-    access_token: str
+    access_token: str | None = None
     token_type: Literal["bearer"] = "bearer"  # noqa: S105
     expires_at: datetime
+    csrf_token: str
     user: AuthenticatedUserRead
 
 

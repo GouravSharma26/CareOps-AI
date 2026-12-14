@@ -1,5 +1,6 @@
 """Typed application settings loaded from environment variables."""
 
+import ipaddress
 from functools import lru_cache
 from typing import Literal
 
@@ -39,9 +40,20 @@ class Settings(BaseSettings):
     neon_database_url: SecretStr | None = None
     redis_url: SecretStr = Field(default=SecretStr("redis://localhost:6379/0"))
     auth_secret_key: SecretStr = Field(default=SecretStr("local-dev-only-change-before-staging"))
-    auth_access_token_expire_minutes: int = Field(default=30, ge=1, le=1440)
+    auth_jwt_issuer: str = "careops-ai"
+    auth_jwt_audience: str = "careops-ai-api"
+    auth_access_token_expire_minutes: int = Field(default=15, ge=1, le=120)
     auth_login_rate_limit_max_attempts: int = Field(default=10, ge=1, le=1000)
+    auth_login_rate_limit_ip_max_attempts: int = Field(default=25, ge=1, le=5000)
+    auth_login_rate_limit_account_max_attempts: int = Field(default=10, ge=1, le=1000)
     auth_login_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
+    auth_rate_limit_max_keys: int = Field(default=10_000, ge=100, le=1_000_000)
+    auth_session_cookie_name: str = "careops_session"
+    auth_csrf_cookie_name: str = "careops_csrf"
+    auth_csrf_header_name: str = "X-CSRF-Token"
+    auth_cookie_secure: bool | None = None
+    auth_cookie_samesite: Literal["lax", "strict", "none"] | None = None
+    trusted_proxy_ips: str = ""
 
     # LLM provider & budget controls
     llm_provider: ProviderName = "fake"
@@ -100,6 +112,19 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "DATABASE_URL cannot use local dev credentials or localhost in production"
                 )
+            if not self.resolved_cookie_secure:
+                raise ValueError("AUTH_COOKIE_SECURE cannot be false in production")
+            origins = self.cors_origin_list
+            if not origins or "*" in origins or any(not o.startswith("https://") for o in origins):
+                raise ValueError(
+                    "Production CORS_ORIGINS must contain explicit https:// origins only"
+                )
+
+        if self.resolved_cookie_samesite == "none" and not self.resolved_cookie_secure:
+            raise ValueError("SameSite=None cookies require AUTH_COOKIE_SECURE=true")
+
+        # Validate trusted proxy CIDR syntax early at startup.
+        _ = self.trusted_proxy_networks
 
         return self
 
@@ -153,8 +178,39 @@ class Settings(BaseSettings):
 
     @property
     def cors_origin_list(self) -> list[str]:
-        """Return parsed non-empty CORS origins."""
-        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+        """Return parsed non-empty CORS origins normalized without trailing slashes."""
+        return [
+            origin.strip().rstrip("/") for origin in self.cors_origins.split(",") if origin.strip()
+        ]
+
+    @property
+    def resolved_cookie_secure(self) -> bool:
+        """Default to Secure cookies in staging/production while keeping HTTP local dev working."""
+        if self.auth_cookie_secure is not None:
+            return self.auth_cookie_secure
+        return self.app_env in {"staging", "production"}
+
+    @property
+    def resolved_cookie_samesite(self) -> Literal["lax", "strict", "none"]:
+        """Default to SameSite=None for cross-origin Pages/Render production and Lax locally."""
+        if self.auth_cookie_samesite is not None:
+            return self.auth_cookie_samesite
+        if self.app_env in {"staging", "production"}:
+            return "none"
+        return "lax"
+
+    @property
+    def trusted_proxy_networks(
+        self,
+    ) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+        """Parse configured trusted reverse-proxy IPs or CIDRs for X-Forwarded-For handling."""
+        networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+        for entry in self.trusted_proxy_ips.split(","):
+            trimmed = entry.strip()
+            if not trimmed:
+                continue
+            networks.append(ipaddress.ip_network(trimmed, strict=False))
+        return networks
 
 
 @lru_cache

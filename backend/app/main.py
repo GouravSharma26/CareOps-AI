@@ -63,7 +63,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_origins=resolved_settings.cors_origin_list,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["*"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Idempotency-Key",
+            "X-CSRF-Token",
+            "X-Request-ID",
+            "X-Correlation-ID",
+        ],
     )
 
     @application.middleware("http")
@@ -82,6 +89,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             correlation_id_ctx.reset(corr_token)
         response.headers["X-Request-ID"] = request_id
         response.headers["X-Correlation-ID"] = correlation_id
+        if request.url.path.startswith("/api/v1/auth") or request.url.path.startswith(
+            "/api/v1/users"
+        ):
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
         return response
 
     @application.exception_handler(AppError)

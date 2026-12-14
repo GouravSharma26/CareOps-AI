@@ -8,9 +8,17 @@
 | NEON_DATABASE_URL | Optional | Remote Neon PostgreSQL connection for connectivity/hosted checks | Yes |
 | REDIS_URL | Yes | Redis connection | Yes |
 | AUTH_SECRET_KEY | Yes outside isolated tests | Signing secret (must be >=32 chars and non-dev in staging/production) | Yes |
-| AUTH_ACCESS_TOKEN_EXPIRE_MINUTES | Optional | Short-lived JWT access token lifetime in minutes (default `30`) | No |
-| AUTH_LOGIN_RATE_LIMIT_MAX_ATTEMPTS | Optional | Failed/total login attempts allowed per IP+email window (default `10`) | No |
+| AUTH_JWT_ISSUER | Optional | Expected JWT `iss` claim (default `careops-ai`) | No |
+| AUTH_JWT_AUDIENCE | Optional | Expected JWT `aud` claim (default `careops-ai-api`) | No |
+| AUTH_ACCESS_TOKEN_EXPIRE_MINUTES | Optional | Short-lived JWT access token lifetime in minutes (default `15`, max `120`) | No |
+| AUTH_LOGIN_RATE_LIMIT_MAX_ATTEMPTS | Optional | Combined IP+account login attempts allowed per window (default `10`) | No |
+| AUTH_LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS | Optional | Per-IP login attempts allowed per window across accounts (default `25`) | No |
+| AUTH_LOGIN_RATE_LIMIT_ACCOUNT_MAX_ATTEMPTS | Optional | Per-account login attempts allowed per window across IPs (default `10`) | No |
 | AUTH_LOGIN_RATE_LIMIT_WINDOW_SECONDS | Optional | Login sliding-window rate-limit interval in seconds (default `60`) | No |
+| AUTH_RATE_LIMIT_MAX_KEYS | Optional | Maximum in-memory sliding-window buckets before LRU eviction (default `10000`) | No |
+| AUTH_COOKIE_SECURE | Optional (`true` in prod) | Sets `Secure` attribute on session/CSRF cookies (`false` forbidden in production) | No |
+| AUTH_COOKIE_SAMESITE | Optional | Cookie `SameSite` policy (`lax` locally; `none` default in staging/production for Pages/Render) | No |
+| TRUSTED_PROXY_IPS | Optional | Comma-separated trusted proxy IPs/CIDRs permitted to supply `X-Forwarded-For` | No |
 | BOOTSTRAP_ADMIN_EMAIL | For CLI bootstrap | Explicit administrator email used by `python -m app.cli.bootstrap_admin` | No |
 | BOOTSTRAP_ADMIN_PASSWORD | For CLI bootstrap | Explicit initial administrator password (`>=12` chars; never defaulted) | Yes |
 | BOOTSTRAP_ADMIN_NAME | Optional for CLI | Display name for the bootstrapped administrator | No |

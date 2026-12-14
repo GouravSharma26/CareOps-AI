@@ -4,12 +4,13 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.agency import Agency
 from app.models.availability import CaregiverAvailability
+from app.models.base import utc_now
 from app.models.caregiver import Caregiver
 from app.models.client import Client
 from app.models.credential import Credential
@@ -192,34 +193,49 @@ class OperationalService:
         home_region: str | None = None,
         max_weekly_minutes: int | None = None,
     ) -> Caregiver:
-        """Update caregiver fields with optimistic concurrency control."""
-        stmt = (
-            select(Caregiver)
-            .where(Caregiver.id == caregiver_id, Caregiver.agency_id == agency_id)
-            .with_for_update()
-        )
-        caregiver = self._session.scalar(stmt)
-        if caregiver is None:
-            raise NotFoundError("Caregiver not found")
-        if caregiver.version != expected_version:
+        """Update caregiver fields via atomic DB conditional `WHERE version = expected_version`."""
+        current = self.get_caregiver(agency_id=agency_id, caregiver_id=caregiver_id)
+        if current.version != expected_version:
             raise ConflictError(
-                f"Caregiver version conflict: expected {expected_version}, "
-                f"found {caregiver.version}"
+                f"Caregiver version conflict: expected {expected_version}, found {current.version}"
             )
+
+        values: dict[str, Any] = {
+            "version": Caregiver.version + 1,
+            "updated_at": utc_now(),
+        }
         if display_name is not None:
-            caregiver.display_name = display_name
+            values["display_name"] = display_name
         if synthetic_phone is not None:
-            caregiver.synthetic_phone = synthetic_phone
+            values["synthetic_phone"] = synthetic_phone
         if status is not None:
-            caregiver.status = status
+            values["status"] = status
         if home_region is not None:
-            caregiver.home_region = home_region
+            values["home_region"] = home_region
         if max_weekly_minutes is not None:
-            caregiver.max_weekly_minutes = max_weekly_minutes
-        caregiver.version += 1
-        self._commit_or_conflict("Caregiver update conflicted with database constraints")
-        self._session.refresh(caregiver)
-        return caregiver
+            values["max_weekly_minutes"] = max_weekly_minutes
+
+        stmt = (
+            update(Caregiver)
+            .where(
+                Caregiver.id == caregiver_id,
+                Caregiver.agency_id == agency_id,
+                Caregiver.version == expected_version,
+            )
+            .values(**values)
+            .returning(Caregiver)
+        )
+        updated = self._execute_conditional_update(
+            stmt,
+            model_type=Caregiver,
+            conflict_message="Caregiver update conflicted with database constraints",
+        )
+        if updated is None:
+            raise ConflictError(
+                f"Caregiver version conflict: expected {expected_version} was concurrently modified"
+            )
+        self._session.commit()
+        return updated
 
     # ------------------------------------------------------------------
     # Skills & Credentials
@@ -316,16 +332,10 @@ class OperationalService:
         availability_status: AvailabilityStatus | None = None,
         source: str | None = None,
     ) -> CaregiverAvailability:
-        """Update an agency-scoped availability window with optimistic locking."""
-        stmt = (
-            select(CaregiverAvailability)
-            .where(
-                CaregiverAvailability.id == availability_id,
-                CaregiverAvailability.agency_id == agency_id,
-            )
-            .with_for_update()
+        """Update availability window via atomic DB `WHERE version = expected_version`."""
+        window = self._caregivers.get_availability_by_id(
+            agency_id=agency_id, availability_id=availability_id
         )
-        window = self._session.scalar(stmt)
         if window is None:
             raise NotFoundError("Availability window not found")
         if window.version != expected_version:
@@ -333,21 +343,45 @@ class OperationalService:
                 f"Availability version conflict: expected {expected_version}, "
                 f"found {window.version}"
             )
+
         new_start = start_at if start_at is not None else window.start_at
         new_end = end_at if end_at is not None else window.end_at
         if new_end <= new_start:
             raise ConflictError("Availability end_at must be strictly after start_at")
 
-        window.start_at = new_start
-        window.end_at = new_end
+        values: dict[str, Any] = {
+            "start_at": new_start,
+            "end_at": new_end,
+            "version": CaregiverAvailability.version + 1,
+            "updated_at": utc_now(),
+        }
         if availability_status is not None:
-            window.availability_status = availability_status
+            values["availability_status"] = availability_status
         if source is not None:
-            window.source = source
-        window.version += 1
-        self._commit_or_conflict("Availability update conflicts with an existing window")
-        self._session.refresh(window)
-        return window
+            values["source"] = source
+
+        stmt = (
+            update(CaregiverAvailability)
+            .where(
+                CaregiverAvailability.id == availability_id,
+                CaregiverAvailability.agency_id == agency_id,
+                CaregiverAvailability.version == expected_version,
+            )
+            .values(**values)
+            .returning(CaregiverAvailability)
+        )
+        updated = self._execute_conditional_update(
+            stmt,
+            model_type=CaregiverAvailability,
+            conflict_message="Availability update conflicts with an existing window",
+        )
+        if updated is None:
+            raise ConflictError(
+                f"Availability version conflict: expected {expected_version} "
+                "was concurrently modified"
+            )
+        self._session.commit()
+        return updated
 
     # ------------------------------------------------------------------
     # Shifts & Events
@@ -412,8 +446,14 @@ class OperationalService:
         return shift, requirements, assignments
 
     def create_shift_assignment(self, payload: ShiftAssignmentCreate) -> ShiftAssignment:
-        """Create a shift assignment scoped to `payload.agency_id`."""
-        self.get_shift(agency_id=payload.agency_id, shift_id=payload.shift_id)
+        """Create a shift assignment scoped to `payload.agency_id` while locking target shift."""
+        shift = self._shifts.get_by_id_for_update(
+            agency_id=payload.agency_id, shift_id=payload.shift_id
+        )
+        if shift is None:
+            raise NotFoundError("Shift not found")
+        if shift.status in ("archived", "cancelled", "completed"):
+            raise ConflictError(f"Cannot assign caregiver to shift in status '{shift.status}'")
         self.get_caregiver(agency_id=payload.agency_id, caregiver_id=payload.caregiver_id)
         assignment = self._shifts.create_assignment(payload)
         self._commit_or_conflict("Assignment violates schedule overlap or active pair constraints")
@@ -447,10 +487,8 @@ class OperationalService:
         urgency: str | None = None,
         required_staff_count: int | None = None,
     ) -> Shift:
-        """Update mutable shift fields with optimistic concurrency control."""
-        shift = self._shifts.get_by_id_for_update(agency_id=agency_id, shift_id=shift_id)
-        if shift is None:
-            raise NotFoundError("Shift not found")
+        """Update mutable shift fields via atomic DB `WHERE version = expected_version`."""
+        shift = self.get_shift(agency_id=agency_id, shift_id=shift_id)
         if shift.version != expected_version:
             raise ConflictError(
                 f"Shift version conflict: expected {expected_version}, found {shift.version}"
@@ -463,23 +501,44 @@ class OperationalService:
         if new_end <= new_start:
             raise ConflictError("Shift end_at must be strictly after start_at")
 
-        shift.start_at = new_start
-        shift.end_at = new_end
+        values: dict[str, Any] = {
+            "start_at": new_start,
+            "end_at": new_end,
+            "version": Shift.version + 1,
+            "updated_at": utc_now(),
+        }
         if timezone is not None:
-            shift.timezone = timezone
+            values["timezone"] = timezone
         if service_region is not None:
-            shift.service_region = service_region
+            values["service_region"] = service_region
         if status is not None:
-            shift.status = status
+            values["status"] = status
         if urgency is not None:
-            shift.urgency = urgency
+            values["urgency"] = urgency
         if required_staff_count is not None:
-            shift.required_staff_count = required_staff_count
-        shift.version += 1
+            values["required_staff_count"] = required_staff_count
 
-        self._commit_or_conflict("Shift update conflicted with database constraints")
-        self._session.refresh(shift)
-        return shift
+        stmt = (
+            update(Shift)
+            .where(
+                Shift.id == shift_id,
+                Shift.agency_id == agency_id,
+                Shift.version == expected_version,
+            )
+            .values(**values)
+            .returning(Shift)
+        )
+        updated = self._execute_conditional_update(
+            stmt,
+            model_type=Shift,
+            conflict_message="Shift update conflicted with database constraints",
+        )
+        if updated is None:
+            raise ConflictError(
+                f"Shift version conflict: expected {expected_version} was concurrently modified"
+            )
+        self._session.commit()
+        return updated
 
     def archive_shift(
         self,
@@ -488,13 +547,12 @@ class OperationalService:
         shift_id: UUID,
         expected_version: int | None = None,
     ) -> Shift:
-        """Soft-archive a shift without destroying historical ShiftEvent rows."""
-        shift = self._shifts.get_by_id_for_update(agency_id=agency_id, shift_id=shift_id)
-        if shift is None:
-            raise NotFoundError("Shift not found")
-        if expected_version is not None and shift.version != expected_version:
+        """Soft-archive a shift atomically without destroying historical ShiftEvent rows."""
+        shift = self.get_shift(agency_id=agency_id, shift_id=shift_id)
+        target_version = expected_version if expected_version is not None else shift.version
+        if shift.version != target_version:
             raise ConflictError(
-                f"Shift version conflict: expected {expected_version}, found {shift.version}"
+                f"Shift version conflict: expected {target_version}, found {shift.version}"
             )
         if shift.status == "archived":
             return shift
@@ -511,11 +569,27 @@ class OperationalService:
                 "Cannot archive a shift with active proposed or confirmed assignments"
             )
 
-        shift.status = "archived"
-        shift.version += 1
-        self._commit_or_conflict("Failed to archive shift due to concurrent update")
-        self._session.refresh(shift)
-        return shift
+        stmt = (
+            update(Shift)
+            .where(
+                Shift.id == shift_id,
+                Shift.agency_id == agency_id,
+                Shift.version == target_version,
+            )
+            .values(status="archived", version=Shift.version + 1, updated_at=utc_now())
+            .returning(Shift)
+        )
+        updated = self._execute_conditional_update(
+            stmt,
+            model_type=Shift,
+            conflict_message="Failed to archive shift due to concurrent update",
+        )
+        if updated is None:
+            raise ConflictError(
+                f"Shift version conflict: expected {target_version} was concurrently modified"
+            )
+        self._session.commit()
+        return updated
 
     def list_shift_events(
         self,
@@ -541,6 +615,21 @@ class OperationalService:
     def count_events_for_agency(self, agency_id: UUID) -> int:
         """Count recorded immutable events within `agency_id`."""
         return self._events.count_for_agency(agency_id)
+
+    def _execute_conditional_update[ModelT](
+        self, stmt: Any, *, model_type: type[ModelT], conflict_message: str
+    ) -> ModelT | None:
+        try:
+            row = self._session.scalar(
+                stmt,
+                execution_options={"populate_existing": True},
+            )
+            if row is not None and not isinstance(row, model_type):
+                raise TypeError(f"Expected {model_type.__name__}, got {type(row).__name__}")
+            return row
+        except IntegrityError as exc:
+            self._session.rollback()
+            raise ConflictError(conflict_message) from exc
 
     def _commit_or_conflict(self, conflict_message: str) -> None:
         try:
