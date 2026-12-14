@@ -8,7 +8,7 @@ from app.observability.logging import sanitize_log_fields
 
 
 def test_health_live_and_ready() -> None:
-    app = create_app(Settings(app_env="test"))
+    app = create_app(Settings(_env_file=None, app_env="test"))  # type: ignore[call-arg]
     client = TestClient(app)
 
     live_resp = client.get("/api/v1/health/live")
@@ -24,7 +24,7 @@ def test_health_live_and_ready() -> None:
 
 
 def test_version_and_correlation_headers() -> None:
-    app = create_app(Settings(app_env="test"))
+    app = create_app(Settings(_env_file=None, app_env="test"))  # type: ignore[call-arg]
     client = TestClient(app)
 
     resp = client.get("/api/v1/version", headers={"X-Correlation-ID": "corr-123"})
@@ -37,7 +37,7 @@ def test_version_and_correlation_headers() -> None:
 
 
 def test_openapi_schema_available() -> None:
-    app = create_app(Settings(app_env="test"))
+    app = create_app(Settings(_env_file=None, app_env="test"))  # type: ignore[call-arg]
     client = TestClient(app)
 
     resp = client.get("/api/v1/openapi.json")

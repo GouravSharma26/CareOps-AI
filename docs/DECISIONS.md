@@ -38,4 +38,26 @@ Record significant decisions here. Each ADR should include: context, options, de
 **Status:** Accepted (Milestone 0 safe default)
 **Date:** 2026-12-14
 
+## ADR-008 — Milestone 0.5 LLM Gateway, Official SDKs, and Dual PostgreSQL/Neon Connectivity
+**Context:** Milestone 0.5 required wiring Google Gemini (primary), Groq (secondary/fallback), and Neon PostgreSQL alongside local Docker PostgreSQL without introducing vendor lock-in inside agents or breaking offline CI.
+**Options:**
+1. Direct SDK calls inside each agent + single `DATABASE_URL`.
+2. Centralized `LLMGateway` (`google-genai` + `groq` + `fake` adapters with `SecretStr`, budgets, retry/fallback controls) and `app.infrastructure.db` (`SQLAlchemy 2` + `psycopg 3`, `pool_pre_ping`, SSL detection for Neon, separate `NEON_DATABASE_URL`).
+**Decision:** Implement Option 2 with `LLM_FALLBACK_ENABLED=false` and `LLM_ALLOW_PAID_USAGE=false` by default, disabling internal SDK auto-retries so the gateway enforces call budgets deterministically.
+**Rationale:** Prevents agents from bypassing timeouts/budgets/secret redaction, keeps CI 100% offline via `FakeLLMProvider`, and preserves independent local Docker PostgreSQL development alongside verified Neon TLS connectivity.
+**Consequences:** Agents in Milestone 4+ must depend solely on `LLMGateway`; `NEON_DATABASE_URL` remains opt-in for remote checks locally and `DATABASE_URL` targets Neon in hosted deployments.
+**Status:** Accepted (Milestone 0.5)
+**Date:** 2026-12-14
+
+## ADR-009 — Gemini 3-Retry Policy and Free-Tier-Gated Groq Failover
+**Context:** Live Milestone 0.5 testing showed upstream `503`/`504` demand spikes on `gemini-3.8-flash` while `gemini-3.5-flash-lite` and Groq `openai/gpt-oss-20b` succeeded.
+**Options:**
+1. Fail immediately on first Gemini busy error or allow hidden SDK retries.
+2. Disable SDK auto-retries (`HttpRetryOptions(attempts=1)`, Groq `max_retries=0`) and implement gateway-owned Gemini retries (`GEMINI_MAX_RETRIES=3`, exponential backoff ~1s/2s/4s bounded by workflow deadline), careful `429` quota vs rate-limit classification, and automatic Groq failover gated by `GROQ_FREE_TIER_VERIFIED` when `LLM_ALLOW_PAID_USAGE=false`.
+**Decision:** Implement Option 2, using `gemini-3.5-flash-lite` as the initial primary Gemini model and recording per-attempt safe metadata and metrics.
+**Rationale:** Handles transient Gemini demand spikes without multiplying SDK/gateway retries, prevents futile retries on exhausted daily quota, avoids unexpected Groq billing unless free allowance is verified, and provides reproducible failover behavior.
+**Consequences:** If Groq free allowance is unverified or exhausted while `LLM_ALLOW_PAID_USAGE=false`, `LLMGateway` raises `FALLBACK_UNAVAILABLE` with coordinator notification and workflow resumability metadata rather than making a billable call.
+**Status:** Accepted
+**Date:** 2026-12-14
+
 Add future ADRs; do not silently change these decisions.

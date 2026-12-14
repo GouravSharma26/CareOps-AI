@@ -2,11 +2,16 @@
 
 ## 1. Model provider abstraction
 
-Create a provider interface so agents do not depend directly on one vendor SDK. Support one provider first; add a second only when the evaluation requires comparison.
+All LLM calls flow through `app.llm.gateway.LLMGateway` (`backend/app/llm/`). Agents must not instantiate vendor SDK clients directly.
 
-Track provider, model name, model version if available, temperature/config, prompt version, structured schema version, token usage, latency, and error.
+Supported adapters:
+- `fake` (`FakeLLMProvider`): deterministic offline adapter for CI and tests.
+- `gemini` (`GeminiProvider`, primary): official `google-genai` SDK (`LLM_MODEL` / `GEMINI_MODEL` defaulting to `gemini-3.5-flash-lite`, plus `GEMINI_LITE_MODEL`), with `HttpRetryOptions(attempts=1)` and gateway-owned bounded retries (`GEMINI_MAX_RETRIES=3`, exponential backoff ~1s, ~2s, ~4s).
+- `groq` (`GroqProvider`, secondary failover): official `groq` SDK (`GROQ_MODEL`, e.g. `openai/gpt-oss-20b`) with SDK `max_retries=0`. Failover runs only when `LLM_FALLBACK_ENABLED=true` and free-tier allowance is verified (`GROQ_FREE_TIER_VERIFIED=true` when `LLM_ALLOW_PAID_USAGE=false`); otherwise `FALLBACK_UNAVAILABLE` is recorded so workflows pause safely for coordinator review.
 
-Ask the human before enabling paid model use or changing provider billing settings.
+Track provider, model name, model version if available, attempt number, temperature/config, prompt version, structured schema version, token usage, latency, fallback flag, and error category/status (`app.llm.usage.UsageRecord`) without storing raw prompt bodies or secrets.
+
+Ask the human before enabling paid model use (`LLM_ALLOW_PAID_USAGE=true`) or changing provider billing settings.
 
 ## 2. Model selection
 

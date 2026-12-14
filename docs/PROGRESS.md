@@ -3,8 +3,8 @@
 Antigravity must update this file after every meaningful work session.
 
 ## Current status
-- Phase: Milestone 0 complete
-- Current milestone: Milestone 0 — Repository reconnaissance and design (Completed)
+- Phase: Milestone 0.5 complete (ready for Milestone 1 review)
+- Current milestone: Milestone 0.5 — Environment, LLM Gateway and Database Connectivity (Completed)
 - Last updated: 2026-12-14
 - Current git commit: main (linked to origin: https://github.com/GouravSharma26/CareOps-AI.git)
 
@@ -12,6 +12,9 @@ Antigravity must update this file after every meaningful work session.
 - [x] Repository inspected
 - [x] Project skeleton
 - [x] CI skeleton
+- [x] Secure environment config & secret redaction (Milestone 0.5)
+- [x] LLM gateway (`fake`, `gemini`, `groq`) & connectivity verified (Milestone 0.5)
+- [x] SQLAlchemy 2 + psycopg 3 connectivity verified for local PG & Neon (Milestone 0.5)
 - [ ] Synthetic data model
 - [ ] Core API
 - [ ] Deterministic candidate matching
@@ -28,19 +31,17 @@ Antigravity must update this file after every meaningful work session.
 - [ ] Deployment and observability
 
 ## Current blockers
-- Docker Desktop Linux engine daemon is not running locally (`//./pipe/dockerDesktopLinuxEngine` unavailable), so `docker compose up` live container startup was not executed (syntax validated via `docker compose config --quiet`).
+- `gemini-3.8-flash` experienced upstream `503`/`504` high demand; initial primary model updated to verified `gemini-3.5-flash-lite` with `GEMINI_MAX_RETRIES=3` and automatic Groq failover (`openai/gpt-oss-20b`) gated by `GROQ_FREE_TIER_VERIFIED` when `LLM_ALLOW_PAID_USAGE=false`.
 
 ## Human decisions pending
-- Confirmation of LLM provider strategy for Milestone 4+ (keep `fake` deterministic adapter for Milestones 1–3; approve any paid provider/API key later).
+- Confirm Groq free-tier status for `openai/gpt-oss-20b` in your Groq Console (`GROQ_FREE_TIER_VERIFIED=true` in `.env`) before enabling live Groq failover in non-mocked runs, and confirm authorization for Milestone 1.
 
 ## Latest test results
-- `docker compose config --quiet` -> exit 0.
 - `.\.venv\Scripts\ruff.exe check backend` -> passed (0 errors).
-- `.\.venv\Scripts\ruff.exe format --check backend` -> passed (22 files formatted).
-- `.\.venv\Scripts\mypy.exe backend/app` -> passed (0 issues in 20 source files).
-- `.\.venv\Scripts\pytest.exe backend/tests -v` -> 4 passed.
-- Local uvicorn startup smoke check (`GET /api/v1/health/live`) -> HTTP 200 OK.
-- `frontend`: `npm run typecheck`, `npm run lint`, `npm test` (1 passed), `npm run build` -> all passed.
+- `.\.venv\Scripts\ruff.exe format --check backend` -> passed (39 files formatted).
+- `.\.venv\Scripts\mypy.exe backend/app` -> passed (0 issues in 33 source files).
+- `.\.venv\Scripts\pytest.exe backend/tests -v` -> 44 passed, 1 skipped (opt-in live DB test).
+- Live checks: Local Docker PostgreSQL `SELECT 1` -> ok (`2198ms`); Neon PostgreSQL `SELECT 1` (SSL) -> ok (`6739ms`); Gemini `gemini-3.5-flash-lite` structured call -> ok (`4374ms`); Groq `openai/gpt-oss-20b` structured call -> ok (`535ms`).
 
 ## Next action
-Proceed to Milestone 1 — Domain and synthetic data upon project owner confirmation.
+Review Milestone 0.5 report and authorize **Milestone 1 — SQLAlchemy domain models, Alembic migrations, and synthetic data pipeline**.

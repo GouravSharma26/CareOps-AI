@@ -16,7 +16,7 @@ Every log should include where applicable:
 - duration,
 - safe error code.
 
-Do not log secrets, full auth headers, or unnecessary sensitive content.
+Do not log secrets, full auth headers, API keys, database URL credentials, or unnecessary sensitive content. `app.observability.logging.sanitize_log_fields` and `redact_sensitive_text` scrub sensitive keys (`*api_key`, `*password`, `*secret`, `*token`, `*database_url`) and embedded key/URL-credential patterns automatically. LLM usage telemetry (`app.llm.usage.UsageRecord`) records token/latency/error metadata without storing prompt or completion text.
 
 ## 2. Tracing
 
@@ -42,10 +42,11 @@ Operational:
 - retries,
 - escalation count.
 
-AI:
-- model latency,
-- token usage,
-- cost estimate,
+AI (captured per attempt via `app.llm.usage.UsageRecord` and `LLMGateway.get_metrics()`):
+- model latency & total LLM latency,
+- token usage & provider usage breakdown,
+- Gemini success rate, Gemini retry count, Gemini `503`/`504` count, Gemini quota exhaustion count,
+- Groq fallback count, Groq fallback success rate, `FALLBACK_UNAVAILABLE` count,
 - invalid structured output,
 - tool-call failure,
 - agent task success.

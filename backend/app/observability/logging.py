@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
@@ -9,7 +10,7 @@ from typing import Any
 correlation_id_ctx: ContextVar[str | None] = ContextVar("correlation_id", default=None)
 request_id_ctx: ContextVar[str | None] = ContextVar("request_id", default=None)
 
-_REDACT_KEYS = frozenset(
+_REDACT_EXACT_KEYS = frozenset(
     {
         "authorization",
         "password",
@@ -17,19 +18,53 @@ _REDACT_KEYS = frozenset(
         "token",
         "api_key",
         "llm_api_key",
+        "gemini_api_key",
+        "groq_api_key",
         "auth_secret_key",
         "database_url",
+        "neon_database_url",
         "redis_url",
     }
 )
 
+_SENSITIVE_KEY_FRAGMENTS = (
+    "password",
+    "secret",
+    "token",
+    "api_key",
+    "credential",
+    "database_url",
+    "dsn",
+)
+
+_URL_CREDENTIALS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:\s/@]+:)([^@\s/]+)(@)")
+_KEY_PREFIX_RE = re.compile(r"\b(AIza[0-9A-Za-z_-]{10,}|gsk_[0-9A-Za-z]{10,})\b")
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Scrub embedded URL passwords and known API key patterns from text."""
+    scrubbed = _URL_CREDENTIALS_RE.sub(r"\1[REDACTED]\3", text)
+    scrubbed = _KEY_PREFIX_RE.sub("[REDACTED_KEY]", scrubbed)
+    return scrubbed
+
+
+def _is_sensitive_key(key: str) -> bool:
+    lowered = key.lower()
+    if lowered in _REDACT_EXACT_KEYS:
+        return True
+    return any(fragment in lowered for fragment in _SENSITIVE_KEY_FRAGMENTS)
+
 
 def sanitize_log_fields(fields: dict[str, Any]) -> dict[str, Any]:
-    """Redact known sensitive keys before emitting structured logs."""
+    """Redact known sensitive keys and embedded secret patterns before emitting logs."""
     sanitized: dict[str, Any] = {}
     for key, value in fields.items():
-        if key.lower() in _REDACT_KEYS:
+        if _is_sensitive_key(key):
             sanitized[key] = "[REDACTED]"
+        elif isinstance(value, dict):
+            sanitized[key] = sanitize_log_fields(value)
+        elif isinstance(value, str):
+            sanitized[key] = redact_sensitive_text(value)
         else:
             sanitized[key] = value
     return sanitized
@@ -50,7 +85,7 @@ class JsonLogFormatter(logging.Formatter):
             "service": self._service_name,
             "environment": self._environment,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": redact_sensitive_text(record.getMessage()),
             "request_id": request_id_ctx.get(),
             "correlation_id": correlation_id_ctx.get(),
         }

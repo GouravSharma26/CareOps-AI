@@ -14,21 +14,17 @@ Keep local setup reproducible and documented.
 
 ## 2. Environment variables
 
-Create `.env.example` with names and safe placeholders:
-- `APP_ENV`
-- `DATABASE_URL`
-- `REDIS_URL`
-- `AUTH_SECRET_KEY`
-- `LLM_PROVIDER`
-- `LLM_API_KEY`
-- `LLM_MODEL`
-- `LLM_TIMEOUT_SECONDS`
-- `LLM_MAX_RETRIES`
-- `SIMULATOR_MODE`
-- `CORS_ORIGINS`
-- `OTEL_EXPORTER_OTLP_ENDPOINT`
+Create `.env.example` with names and safe placeholders (canonical reference: `specs/ENVIRONMENT_VARIABLES.md`):
+- `APP_ENV`, `APP_NAME`
+- `DATABASE_URL`, `NEON_DATABASE_URL`
+- `REDIS_URL`, `AUTH_SECRET_KEY`
+- `LLM_PROVIDER`, `LLM_MODEL`, `LLM_FALLBACK_PROVIDER`, `LLM_FALLBACK_ENABLED`
+- `LLM_TIMEOUT_SECONDS`, `LLM_MAX_RETRIES`, `LLM_MAX_CALLS_PER_WORKFLOW`, `LLM_MAX_OUTPUT_TOKENS`, `LLM_ALLOW_PAID_USAGE`
+- `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_LITE_MODEL`
+- `GROQ_API_KEY`, `GROQ_MODEL`
+- `SIMULATOR_MODE`, `CORS_ORIGINS`, `OTEL_EXPORTER_OTLP_ENDPOINT`
 
-Do not put actual credentials in `.env.example`. `.env` must be ignored by git.
+Do not put actual credentials in `.env.example`. `.env` must be ignored by git. Local Docker PostgreSQL continues using local `DATABASE_URL`; hosted deployments point `DATABASE_URL` at Neon with `sslmode=require`.
 
 ## 3. Default safety configuration
 

@@ -15,4 +15,6 @@
 | Scope creep | Incomplete MVP | Prioritize primary vertical slice |
 | Sensitive data introduced | Privacy/security risk | Synthetic-only default and human approval gate |
 | Unsupported compliance claim | Legal/reputation risk | Never claim certification/compliance without assessment |
-| Docker daemon unavailable locally | Cannot verify live container startup | Validate `docker compose config`; document local Docker Desktop startup requirement |
+| Host port conflicts on local Docker | Container bind failure on default 5432/8000 | Parameterized host ports in `docker-compose.yml` via `.env` overrides |
+| Gemini preview/flash upstream 503/504 spikes | Single model ID unavailable under demand | Configurable `GEMINI_MODEL` + `GEMINI_LITE_MODEL`, bounded retries, `HttpRetryOptions(attempts=1)` |
+| Neon free-tier cold start (~6-7s) | Initial DB connection latency/timeout | `pool_pre_ping=True`, `connect_timeout=10`, conservative pooling, SSL `require` |

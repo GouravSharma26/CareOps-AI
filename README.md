@@ -35,3 +35,9 @@
 A deployed application in which an agency coordinator can simulate a caregiver cancellation, inspect an auditable multi-agent workflow, review eligible replacement candidates, approve or reject a proposed assignment, and inspect evaluation/operational metrics.
 
 The first end-to-end vertical slice is the priority. Secondary documentation and care-note workflows must not delay a reliable shift-recovery MVP.
+
+## Quick local verification (Milestone 0.5)
+
+- **LLM gateway & providers:** [`docs/LLM_PROVIDER_GUIDE.md`](docs/LLM_PROVIDER_GUIDE.md) and [`docs/FREE_TIER_LIMITATIONS.md`](docs/FREE_TIER_LIMITATIONS.md)
+- **Backend checks (offline CI mode):** `.\.venv\Scripts\ruff.exe check backend`, `.\.venv\Scripts\mypy.exe backend/app`, `.\.venv\Scripts\pytest.exe backend/tests -v`
+- **Local containers:** `docker compose up -d --build` (uses local `.env` overrides; keep `.env` untracked)
