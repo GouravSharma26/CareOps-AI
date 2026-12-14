@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-careops_dev_only}
       POSTGRES_DB: ${POSTGRES_DB:-careops_ai}
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
       - careops_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -20,7 +20,7 @@ services:
     image: redis:7-alpine
     container_name: careops-redis
     ports:
-      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
     volumes:
       - careops_redisdata:/data
     healthcheck:
@@ -41,12 +41,28 @@ services:
       AUTH_SECRET_KEY: ${AUTH_SECRET_KEY:-local-dev-only-change-before-staging}
       LLM_PROVIDER: ${LLM_PROVIDER:-fake}
       LLM_MODEL: ${LLM_MODEL:-fake-deterministic-v1}
+      LLM_FALLBACK_PROVIDER: ${LLM_FALLBACK_PROVIDER:-groq}
+      LLM_FALLBACK_ENABLED: ${LLM_FALLBACK_ENABLED:-false}
       LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-30}
       LLM_MAX_RETRIES: ${LLM_MAX_RETRIES:-2}
+      LLM_WORKFLOW_DEADLINE_SECONDS: ${LLM_WORKFLOW_DEADLINE_SECONDS:-60}
+      LLM_MAX_CALLS_PER_WORKFLOW: ${LLM_MAX_CALLS_PER_WORKFLOW:-3}
+      LLM_MAX_OUTPUT_TOKENS: ${LLM_MAX_OUTPUT_TOKENS:-1024}
+      LLM_ALLOW_PAID_USAGE: ${LLM_ALLOW_PAID_USAGE:-false}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-}
+      GEMINI_LITE_MODEL: ${GEMINI_LITE_MODEL:-gemini-3.5-flash-lite}
+      GEMINI_MAX_RETRIES: ${GEMINI_MAX_RETRIES:-3}
+      GEMINI_BUSY_BACKOFF_BASE_SECONDS: ${GEMINI_BUSY_BACKOFF_BASE_SECONDS:-1}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-20b}
+      GROQ_FREE_TIER_VERIFIED: ${GROQ_FREE_TIER_VERIFIED:-false}
+      GROQ_VERIFIED_FREE_MODELS: ${GROQ_VERIFIED_FREE_MODELS:-openai/gpt-oss-20b}
+      NEON_DATABASE_URL: ${NEON_DATABASE_URL:-}
       SIMULATOR_MODE: ${SIMULATOR_MODE:-true}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${API_HOST_PORT:-8000}:8000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -64,9 +80,9 @@ services:
       dockerfile: Dockerfile
     container_name: careops-frontend
     environment:
-      VITE_API_BASE_URL: http://localhost:8000/api/v1
+      VITE_API_BASE_URL: http://localhost:${API_HOST_PORT:-8000}/api/v1
     ports:
-      - "127.0.0.1:5173:5173"
+      - "127.0.0.1:${FRONTEND_HOST_PORT:-5173}:5173"
     depends_on:
       api:
         condition: service_healthy
