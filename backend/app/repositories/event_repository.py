@@ -1,0 +1,57 @@
+"""Agency-scoped shift event persistence repository."""
+
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.models.shift_event import ShiftEvent
+from app.schemas.shift import ShiftEventCreate
+
+
+class EventRepository:
+    """Data access for immutable agency-scoped shift events."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def record_event(
+        self, payload: ShiftEventCreate, *, entity_id: UUID | None = None
+    ) -> ShiftEvent:
+        """Insert a shift event with idempotency and cancellation constraints enforced by DB."""
+        event = ShiftEvent(
+            id=entity_id,
+            agency_id=payload.agency_id,
+            shift_id=payload.shift_id,
+            caregiver_id=payload.caregiver_id,
+            event_type=payload.event_type,
+            source=payload.source,
+            idempotency_key=payload.idempotency_key,
+            actor_id=payload.actor_id,
+            correlation_id=payload.correlation_id,
+            event_payload=payload.event_payload,
+            occurred_at=payload.occurred_at,
+        )
+        self._session.add(event)
+        self._session.flush()
+        return event
+
+    def get_by_idempotency_key(
+        self, *, agency_id: UUID, source: str, idempotency_key: str
+    ) -> ShiftEvent | None:
+        """Look up an existing event by agency, source, and idempotency key."""
+        stmt = select(ShiftEvent).where(
+            ShiftEvent.agency_id == agency_id,
+            ShiftEvent.source == source,
+            ShiftEvent.idempotency_key == idempotency_key,
+        )
+        return self._session.scalar(stmt)
+
+    def list_for_shift(self, *, agency_id: UUID, shift_id: UUID) -> list[ShiftEvent]:
+        """List events for an agency-scoped shift ordered chronologically."""
+        stmt = (
+            select(ShiftEvent)
+            .where(ShiftEvent.agency_id == agency_id, ShiftEvent.shift_id == shift_id)
+            .order_by(ShiftEvent.occurred_at)
+        )
+        return list(self._session.scalars(stmt))

@@ -1,1 +1,26 @@
-"""SQLAlchemy ORM models."""
+"""SQLAlchemy ORM model exports for application and Alembic metadata discovery."""
+
+from app.models.agency import Agency
+from app.models.availability import CaregiverAvailability
+from app.models.base import Base
+from app.models.caregiver import Caregiver
+from app.models.client import Client
+from app.models.credential import Credential
+from app.models.shift import Shift, ShiftAssignment, ShiftRequirement
+from app.models.shift_event import ShiftEvent
+from app.models.skill import CaregiverSkill, Skill
+
+__all__ = [
+    "Agency",
+    "Base",
+    "Caregiver",
+    "CaregiverAvailability",
+    "CaregiverSkill",
+    "Client",
+    "Credential",
+    "Shift",
+    "ShiftAssignment",
+    "ShiftEvent",
+    "ShiftRequirement",
+    "Skill",
+]
