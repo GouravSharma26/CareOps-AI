@@ -1,4 +1,9 @@
-"""Agency-scoped shift event persistence repository."""
+"""Agency-scoped append-only shift event persistence repository.
+
+This repository intentionally exposes only append (`record_event`) and read operations.
+Mutation (`update`/`delete`) methods are prohibited; PostgreSQL triggers enforce
+append-only immutability on `shift_events`.
+"""
 
 from uuid import UUID
 
@@ -10,7 +15,7 @@ from app.schemas.shift import ShiftEventCreate
 
 
 class EventRepository:
-    """Data access for immutable agency-scoped shift events."""
+    """Append-only data access for immutable agency-scoped shift events."""
 
     def __init__(self, session: Session) -> None:
         self._session = session
@@ -18,7 +23,7 @@ class EventRepository:
     def record_event(
         self, payload: ShiftEventCreate, *, entity_id: UUID | None = None
     ) -> ShiftEvent:
-        """Insert a shift event with idempotency and cancellation constraints enforced by DB."""
+        """Append a shift event with idempotency and cancellation constraints enforced by DB."""
         event = ShiftEvent(
             id=entity_id,
             agency_id=payload.agency_id,
@@ -35,6 +40,14 @@ class EventRepository:
         self._session.add(event)
         self._session.flush()
         return event
+
+    def get_by_id(self, *, agency_id: UUID, event_id: UUID) -> ShiftEvent | None:
+        """Fetch an immutable event strictly scoped by `agency_id`."""
+        stmt = select(ShiftEvent).where(
+            ShiftEvent.id == event_id,
+            ShiftEvent.agency_id == agency_id,
+        )
+        return self._session.scalar(stmt)
 
     def get_by_idempotency_key(
         self, *, agency_id: UUID, source: str, idempotency_key: str

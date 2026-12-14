@@ -74,8 +74,8 @@
 Use deterministic fake LLM provider (`LLM_PROVIDER=fake`) for all unit tests and CI. Use live LLM or Neon integration tests only as opt-in tests (`CAREOPS_RUN_LIVE_TESTS=1`) requiring configured credentials and human-approved cost. Never make CI depend on a paid provider.
 
 PostgreSQL model, constraint, and migration tests (`backend/tests/test_postgres_models_and_migrations.py`, marked `@pytest.mark.postgres`):
-- Run against a dedicated local/CI PostgreSQL test database (`careops_ai_test`) created empty, migrated through `0001 -> 0002 -> 0001 -> head` and `downgrade base -> head`, and explicitly guarded to refuse running against Neon/SSL or non-local hosts.
-- Verify `ON DELETE RESTRICT` immutable `ShiftEvent` protection (caregiver/shift hard delete rejected; soft `inactive`/`archived` allowed), `status IN ('confirmed', 'completed')` overlap exclusion (including `cancelled`/`superseded` non-blocking & adjacent intervals), and concurrent 4-thread `SeedService` + conflict detection tests.
+- Run against a dedicated local/CI PostgreSQL test database (`careops_ai_test`) created empty, migrated through `0001 -> 0002 -> 0003 -> 0002 -> head` and `downgrade base -> head`, and explicitly guarded to refuse running against Neon/SSL or non-local hosts.
+- Verify `ON DELETE RESTRICT` immutable `ShiftEvent` protection (caregiver/shift hard delete rejected; soft `inactive`/`archived` allowed), `0003` append-only triggers (direct SQL and ORM `UPDATE`/`DELETE` on `shift_events` rejected at database level), `status IN ('confirmed', 'completed')` overlap exclusion (including `cancelled`/`superseded` non-blocking & adjacent intervals), and concurrent 4-thread `SeedService` + conflict detection tests.
 - Run offline unit tests only: `pytest backend/tests -m "not postgres" -v`.
 - Run PostgreSQL integration tests: `pytest backend/tests -m postgres -v`.
 

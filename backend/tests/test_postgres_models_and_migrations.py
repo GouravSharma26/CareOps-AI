@@ -15,7 +15,7 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.infrastructure.config import get_settings
@@ -94,7 +94,8 @@ def pg_engine() -> Iterator[Engine]:
     cfg.set_main_option("sqlalchemy.url", test_db_url)
     command.upgrade(cfg, "0001")
     command.upgrade(cfg, "0002")
-    command.downgrade(cfg, "0001")
+    command.upgrade(cfg, "0003")
+    command.downgrade(cfg, "0002")
     command.upgrade(cfg, "head")
 
     engine = build_engine(test_db_url)
@@ -621,6 +622,72 @@ def test_12b_shiftevent_history_prevents_hard_delete_and_allows_soft_status(
     ).all()
     assert len(remaining_events) == 1
     assert remaining_events[0].caregiver_id == fx["cg1"].id
+
+
+def test_12c_shiftevent_append_only_triggers_block_update_and_delete(
+    db_session: Session,
+) -> None:
+    fx = _seed_two_agencies(db_session)
+    events = EventRepository(db_session)
+    now = fx["now"]
+
+    # Repository must not expose mutation methods
+    for forbidden_method in ("update", "update_event", "delete", "delete_event"):
+        assert not hasattr(EventRepository, forbidden_method)
+
+    # Normal INSERT succeeds
+    event = events.record_event(
+        ShiftEventCreate(
+            agency_id=fx["a1"].id,
+            shift_id=fx["sh1"].id,
+            caregiver_id=fx["cg1"].id,
+            event_type="caregiver_cancellation",
+            source="coordinator_ui",
+            idempotency_key="append-only-test-1",
+            event_payload={"reason": "synthetic_illness"},
+            occurred_at=now,
+        )
+    )
+
+    # Direct SQL UPDATE fails at database trigger level
+    with pytest.raises(DBAPIError, match="shift_events is append-only"):
+        with db_session.begin_nested():
+            db_session.execute(
+                text("UPDATE shift_events SET event_payload = '{}' WHERE id = :id"),
+                {"id": str(event.id)},
+            )
+
+    # Direct SQL DELETE fails at database trigger level
+    with pytest.raises(DBAPIError, match="shift_events is append-only"):
+        with db_session.begin_nested():
+            db_session.execute(
+                text("DELETE FROM shift_events WHERE id = :id"),
+                {"id": str(event.id)},
+            )
+
+    # ORM UPDATE fails at database trigger level
+    with pytest.raises(DBAPIError, match="shift_events is append-only"):
+        with db_session.begin_nested():
+            event.event_payload = {"tampered": True}
+            db_session.flush()
+    db_session.expire(event)
+
+    # ORM DELETE fails at database trigger level
+    with pytest.raises(DBAPIError, match="shift_events is append-only"):
+        with db_session.begin_nested():
+            db_session.delete(event)
+            db_session.flush()
+    db_session.expire(event)
+
+    # Caregiver and shift archival continue to work and event history remains intact
+    fx["cg1"].status = "inactive"
+    fx["sh1"].status = "archived"
+    db_session.flush()
+
+    fetched = events.get_by_id(agency_id=fx["a1"].id, event_id=event.id)
+    assert fetched is not None
+    assert fetched.event_payload == {"reason": "synthetic_illness"}
+    assert len(events.list_for_shift(agency_id=fx["a1"].id, shift_id=fx["sh1"].id)) == 1
 
 
 def test_13_duplicate_cancellation_event_rejected(db_session: Session) -> None:

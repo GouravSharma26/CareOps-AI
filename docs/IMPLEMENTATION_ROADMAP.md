@@ -18,11 +18,16 @@ Acceptance: clean local startup and CI skeleton.
 Acceptance: mocked gateway/provider tests pass and live connectivity verified.
 
 ## Milestone 1 — Domain and synthetic data (Completed)
-- Define Pydantic/domain models and SQLAlchemy 2 ORM entities (11 core tables).
-- Create initial Alembic migration (`0001_initial_domain_schema`) with `btree_gist` exclusion constraints and composite agency-scoped FKs.
+- Define Pydantic/domain models and SQLAlchemy 2 ORM entities (12 core tables incl. `seed_runs`).
+- Create Alembic migrations (`0001_initial_domain_schema`, `0002_preserve_event_history_and_assignment_integrity`).
 - Seed deterministic synthetic agencies, clients, caregivers, skills, credentials, availability, shifts, assignments, and cancellation events (`small` and `eval` profiles).
 - Add data quality validation and PostgreSQL integration tests.
-Acceptance: repeatable seed, clean empty-DB migration, and domain/PostgreSQL tests pass.
+Acceptance: repeatable/concurrent seed, clean empty-DB migration, and domain/PostgreSQL tests pass.
+
+## Milestone 1.1 — Append-only audit event protection (Completed)
+- Add forward Alembic migration `0003_enforce_append_only_shift_events` with PostgreSQL `BEFORE UPDATE` and `BEFORE DELETE` triggers rejecting mutations on `shift_events`.
+- Ensure `EventRepository` exposes only append and read operations while preserving caregiver/shift archival and `RESTRICT` foreign keys.
+Acceptance: direct SQL and ORM `UPDATE`/`DELETE` on `shift_events` fail at the PostgreSQL trigger level; `0002 -> 0003 -> 0002 -> 0003` passes.
 
 ## Milestone 2 — Core API
 - CRUD for shifts, caregivers, availability.

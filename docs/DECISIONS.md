@@ -82,4 +82,15 @@ Record significant decisions here. Each ADR should include: context, options, de
 **Status:** Accepted (Milestone 1 hardening)
 **Date:** 2026-12-14
 
+## ADR-012 — PostgreSQL Triggers for Append-Only `shift_events` Audit Protection
+**Context:** While `ON DELETE RESTRICT` FKs (`0002`) prevented deleting referenced caregivers and shifts, `shift_events` could still be modified via direct `UPDATE` or `DELETE` SQL/ORM operations.
+**Options:**
+1. Rely solely on repository conventions and Python ORM event hooks.
+2. Add forward Alembic migration `0003_enforce_append_only_shift_events` installing PostgreSQL `BEFORE UPDATE` and `BEFORE DELETE` triggers (`prevent_shift_event_mutation()`) alongside an append/read-only `EventRepository`.
+**Decision:** Implement Option 2 so PostgreSQL itself rejects any `UPDATE` or `DELETE` on `shift_events` while allowing normal `INSERT`s and preserving `RESTRICT` FKs and caregiver/shift archival.
+**Rationale:** Ensures tamper-resistant operational audit trails across ORM, raw SQL, and future migrations/services.
+**Consequences:** `shift_events` rows are strictly immutable once inserted; corrections must be recorded as subsequent compensating/audit events.
+**Status:** Accepted (Milestone 1.1)
+**Date:** 2026-12-14
+
 Add future ADRs; do not silently change these decisions.

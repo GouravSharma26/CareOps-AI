@@ -27,7 +27,11 @@ if TYPE_CHECKING:
 
 
 class ShiftEvent(UUIDPrimaryKeyMixin, Base):
-    """Immutable operational domain event attached to a shift."""
+    """Immutable, append-only operational domain event attached to a shift.
+
+    PostgreSQL triggers (`0003_enforce_append_only_shift_events`) reject all UPDATE
+    and DELETE operations, while RESTRICT foreign keys preserve referenced entities.
+    """
 
     __tablename__ = "shift_events"
     __table_args__ = (
