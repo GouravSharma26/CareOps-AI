@@ -77,16 +77,19 @@ Shift attributes:
 - Fixed seed reproduces the same scenario.
 - No real personal data appears in fixtures or logs.
 
-## 6. Data versioning
+## 6. Data versioning & concurrent seed safety
 
-Record:
+Record in `seed_runs` (`UNIQUE (dataset_version, profile, seed)`):
 - generator version,
 - scenario schema version,
 - random seed,
 - dataset version,
 - generation parameters,
-- timestamp,
-- checksum.
+- created & completed timestamps,
+- completion status (`in_progress`, `completed`, `failed`),
+- SHA-256 dataset checksum.
+
+`SeedService` uses a PostgreSQL transaction-scoped advisory lock (`pg_advisory_xact_lock`) paired with `INSERT ... ON CONFLICT DO NOTHING`, raises `SeedConflictError` if an existing completed run has a conflicting checksum/generator/parameters, and rolls back cleanly on failure without marking `completed`.
 
 ## 7. Pipeline commands
 

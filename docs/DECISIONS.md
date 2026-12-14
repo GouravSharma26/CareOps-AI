@@ -71,4 +71,15 @@ Record significant decisions here. Each ADR should include: context, options, de
 **Status:** Accepted (Milestone 1)
 **Date:** 2026-12-14
 
+## ADR-011 — Immutable `ShiftEvent` History, `confirmed/completed` Overlap Guard, and `SeedRun` Provenance
+**Context:** Independent Milestone 1 review identified three database-hardening gaps: composite `ON DELETE SET NULL` on `(caregiver_id, agency_id)` conflicted with non-null `agency_id`, ORM/FK cascade on `Shift.events` allowed deleting immutable event history, `excl_caregiver_confirmed_overlap` omitted `'completed'` assignments, and `SeedService` lacked provenance tracking and concurrency serialization.
+**Options:**
+1. Enforce immutability, completed overlap checks, and seed deduplication only in Python.
+2. Add forward migration `0002_preserve_event_history_and_assignment_integrity` changing `shift_events` FKs to `ON DELETE RESTRICT`, removing `Shift.events` delete cascade, updating `excl_caregiver_confirmed_overlap` to `WHERE (status IN ('confirmed', 'completed'))`, adding `'archived'` shift status, and introducing `seed_runs` with `pg_advisory_xact_lock` + conflict-safe inserts + `SeedConflictError`.
+**Decision:** Implement Option 2 via forward migration `0002` without rewriting `0001`.
+**Rationale:** Enforces audit history retention and historical schedule integrity at the PostgreSQL layer, prevents concurrent seeding races, and rejects silent dataset checksum/parameter drift.
+**Consequences:** Caregivers and shifts with `shift_events` must be soft-deactivated (`inactive`, `cancelled`, `archived`) rather than hard-deleted; concurrent seeders safely serialize and preserve existing seed records.
+**Status:** Accepted (Milestone 1 hardening)
+**Date:** 2026-12-14
+
 Add future ADRs; do not silently change these decisions.

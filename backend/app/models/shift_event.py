@@ -1,4 +1,4 @@
-"""ShiftEvent ORM entity with idempotency and duplicate cancellation guards."""
+"""ShiftEvent ORM entity with immutable history and duplicate cancellation guards."""
 
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -34,13 +34,13 @@ class ShiftEvent(UUIDPrimaryKeyMixin, Base):
         ForeignKeyConstraint(
             ["shift_id", "agency_id"],
             ["shifts.id", "shifts.agency_id"],
-            ondelete="CASCADE",
+            ondelete="RESTRICT",
             name="fk_shift_events_shift_agency",
         ),
         ForeignKeyConstraint(
             ["caregiver_id", "agency_id"],
             ["caregivers.id", "caregivers.agency_id"],
-            ondelete="SET NULL",
+            ondelete="RESTRICT",
             name="fk_shift_events_caregiver_agency",
         ),
         UniqueConstraint(
@@ -78,7 +78,7 @@ class ShiftEvent(UUIDPrimaryKeyMixin, Base):
 
     agency_id: Mapped[UUID] = mapped_column(
         Uuid(as_uuid=True),
-        ForeignKey("agencies.id", ondelete="CASCADE"),
+        ForeignKey("agencies.id", ondelete="RESTRICT"),
         nullable=False,
         index=True,
     )

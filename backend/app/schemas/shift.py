@@ -8,7 +8,9 @@ from pydantic import BaseModel, Field, model_validator
 
 from app.schemas.common import AwareDatetime, ORMBaseModel
 
-ShiftStatus = Literal["scheduled", "uncovered", "in_recovery", "assigned", "completed", "cancelled"]
+ShiftStatus = Literal[
+    "scheduled", "uncovered", "in_recovery", "assigned", "completed", "cancelled", "archived"
+]
 ShiftUrgency = Literal["low", "medium", "high", "critical"]
 AssignmentStatus = Literal["proposed", "confirmed", "cancelled", "completed", "superseded"]
 ShiftEventType = Literal[

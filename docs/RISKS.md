@@ -20,3 +20,5 @@
 | Neon free-tier cold start (~6-7s) | Initial DB connection latency/timeout | `pool_pre_ping=True`, `connect_timeout=10`, conservative pooling, SSL `require` |
 | `btree_gist` extension dependency | Migration failure if extension unavailable | `CREATE EXTENSION IF NOT EXISTS btree_gist` in Alembic `0001`; verified on Postgres 16 |
 | Integration test DB recreation | Accidental reset of remote DB | Integration harness strictly rejects Neon/SSL or non-local hosts |
+| Concurrent seed race / silent drift | Duplicate seed error or mismatched dataset | `pg_advisory_xact_lock`, `ON CONFLICT DO NOTHING`, and `seed_runs` checksum/config validation |
+| Deleting entities with audit events | Lost immutable event trail | `ON DELETE RESTRICT` on `shift_events` and soft-status lifecycle (`inactive`/`archived`) |

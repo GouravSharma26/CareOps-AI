@@ -49,7 +49,8 @@ class Shift(UUIDPrimaryKeyMixin, TimestampMixin, VersionMixin, Base):
         CheckConstraint("required_staff_count >= 1", name="shift_required_staff_positive"),
         CheckConstraint(
             "status IN ("
-            "'scheduled', 'uncovered', 'in_recovery', 'assigned', 'completed', 'cancelled'"
+            "'scheduled', 'uncovered', 'in_recovery', 'assigned', "
+            "'completed', 'cancelled', 'archived'"
             ")",
             name="shift_status",
         ),
@@ -102,7 +103,7 @@ class Shift(UUIDPrimaryKeyMixin, TimestampMixin, VersionMixin, Base):
     )
     events: Mapped[list["ShiftEvent"]] = relationship(
         back_populates="shift",
-        cascade="all, delete-orphan",
+        passive_deletes="all",
     )
 
 
@@ -197,7 +198,7 @@ class ShiftAssignment(UUIDPrimaryKeyMixin, TimestampMixin, VersionMixin, Base):
             (text("tstzrange(assignment_start_at, assignment_end_at, '[)')"), "&&"),
             name="excl_caregiver_confirmed_overlap",
             using="gist",
-            where=text("status = 'confirmed'"),
+            where=text("status IN ('confirmed', 'completed')"),
         ),
     )
 

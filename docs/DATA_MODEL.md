@@ -135,12 +135,15 @@ erDiagram
     caregivers ||--o{ shift_assignments : assigned_to
     shifts ||--o{ shift_events : emits
     caregivers ||--o{ shift_events : referenced_in
+    seed_runs ||--o{ seed_runs : provenance
 ```
 
-### Implemented PostgreSQL Extensions & Invariants (`0001_initial_domain_schema`)
+### Implemented PostgreSQL Extensions & Invariants (`0001` & `0002`)
 - **Required PostgreSQL extension:** `btree_gist` (`CREATE EXTENSION IF NOT EXISTS btree_gist;`), enabled in revision `0001`.
 - **Agency-scoped composite foreign keys:** `clients`, `caregivers`, `skills`, and `shifts` expose `UNIQUE (id, agency_id)` so child records enforce `(entity_id, agency_id)` foreign keys, preventing cross-agency joins at the database level.
+- **Immutable `shift_events` history (hardened in `0002`):** `shift_events` enforces `ON DELETE RESTRICT` on `shifts`, `caregivers`, and `agencies`, and `Shift.events` uses `passive_deletes="all"` with no ORM delete cascade. Caregivers and shifts with historical events cannot be hard-deleted; use `status = 'inactive'` or `status IN ('cancelled', 'archived')`.
 - **Interval & date checks:** `shifts.end_at > start_at`, `caregiver_availability.end_at > start_at`, `shift_assignments.assignment_end_at > assignment_start_at`, `credentials.expires_at > issued_at`, and `caregivers.max_weekly_minutes BETWEEN 0 AND 10080`.
 - **Unique caregiver-skill pairs:** `UNIQUE (caregiver_id, skill_id)` on `caregiver_skills`.
-- **Multi-caregiver shifts & overlap protection:** `shift_assignments` allows distinct caregivers per shift (`uq_shift_assignments_active_pair` partial unique index on `(shift_id, caregiver_id)` where `status IN ('proposed', 'confirmed')`) while `excl_caregiver_confirmed_overlap` (`EXCLUDE USING gist (caregiver_id WITH =, tstzrange(assignment_start_at, assignment_end_at, '[)') WITH &&) WHERE (status = 'confirmed')`) prevents overlapping confirmed assignments for any caregiver.
+- **Multi-caregiver shifts & overlap protection (hardened in `0002`):** `shift_assignments` allows distinct caregivers per shift (`uq_shift_assignments_active_pair` partial unique index on `(shift_id, caregiver_id)` where `status IN ('proposed', 'confirmed')`) while `excl_caregiver_confirmed_overlap` (`EXCLUDE USING gist (caregiver_id WITH =, tstzrange(assignment_start_at, assignment_end_at, '[)') WITH &&) WHERE (status IN ('confirmed', 'completed'))`) prevents overlapping confirmed or completed assignments for any caregiver while allowing cancelled/superseded records not to block new scheduling.
 - **Duplicate cancellation prevention:** `uq_shift_events_agency_source_idempotency` plus partial unique indexes `uq_shift_events_caregiver_cancellation_with_cg` and `uq_shift_events_caregiver_cancellation_no_cg`.
+- **Seed provenance (`seed_runs`, added in `0002`):** `UNIQUE (dataset_version, profile, seed)` tracks `generator_version`, `dataset_checksum`, `parameters_json`, `record_counts_json`, `status`, `created_at`, and `completed_at`.

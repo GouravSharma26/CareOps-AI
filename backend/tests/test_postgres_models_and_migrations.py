@@ -2,6 +2,8 @@
 
 import os
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -11,7 +13,7 @@ from uuid import uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
@@ -22,8 +24,12 @@ from app.infrastructure.db import (
     build_session_factory,
     normalize_psycopg_url,
     requires_ssl,
+    session_scope,
 )
-from app.models.shift import Shift
+from app.models.agency import Agency
+from app.models.seed_run import SeedRun
+from app.models.shift import Shift, ShiftAssignment
+from app.models.shift_event import ShiftEvent
 from app.repositories.agency_repository import AgencyRepository
 from app.repositories.caregiver_repository import CaregiverRepository
 from app.repositories.client_repository import ClientRepository
@@ -41,7 +47,7 @@ from app.schemas.shift import (
     ShiftRequirementCreate,
 )
 from app.schemas.skill import CaregiverSkillCreate, SkillCreate
-from app.services.seed_service import SeedService
+from app.services.seed_service import SeedConflictError, SeedService
 from app.simulation.generators.synthetic_data import generate_synthetic_dataset
 
 pytestmark = pytest.mark.postgres
@@ -86,6 +92,9 @@ def pg_engine() -> Iterator[Engine]:
 
     cfg = Config(str(_ALEMBIC_INI))
     cfg.set_main_option("sqlalchemy.url", test_db_url)
+    command.upgrade(cfg, "0001")
+    command.upgrade(cfg, "0002")
+    command.downgrade(cfg, "0001")
     command.upgrade(cfg, "head")
 
     engine = build_engine(test_db_url)
@@ -230,6 +239,7 @@ def test_18_migration_created_all_core_tables_and_extension(pg_engine: Engine) -
         "shift_requirements",
         "shift_assignments",
         "shift_events",
+        "seed_runs",
         "alembic_version",
     }
     assert expected.issubset(tables)
@@ -429,14 +439,15 @@ def test_10_and_11_shift_requirements_and_multiple_caregivers_per_shift(
     assert len(assigned) == 2
 
 
-def test_12_overlapping_confirmed_assignments_rejected_by_postgres_exclusion(
+def test_12_assignment_overlap_exclusion_covers_confirmed_and_completed(
     db_session: Session,
 ) -> None:
     fx = _seed_two_agencies(db_session)
     shifts = ShiftRepository(db_session)
     now = fx["now"]
 
-    shifts.create_assignment(
+    # Confirmed vs confirmed overlap rejected
+    first_asg = shifts.create_assignment(
         ShiftAssignmentCreate(
             agency_id=fx["a1"].id,
             shift_id=fx["sh1"].id,
@@ -446,7 +457,6 @@ def test_12_overlapping_confirmed_assignments_rejected_by_postgres_exclusion(
             assignment_end_at=now + timedelta(hours=4),
         )
     )
-
     with pytest.raises(IntegrityError):
         with db_session.begin_nested():
             shifts.create_assignment(
@@ -459,6 +469,158 @@ def test_12_overlapping_confirmed_assignments_rejected_by_postgres_exclusion(
                     assignment_end_at=now + timedelta(hours=6),
                 )
             )
+
+    # Transition first assignment to completed -> completed vs confirmed overlap still rejected
+    first_asg.status = "completed"
+    db_session.flush()
+    with pytest.raises(IntegrityError):
+        with db_session.begin_nested():
+            shifts.create_assignment(
+                ShiftAssignmentCreate(
+                    agency_id=fx["a1"].id,
+                    shift_id=fx["sh2"].id,
+                    caregiver_id=fx["cg1"].id,
+                    status="confirmed",
+                    assignment_start_at=now + timedelta(hours=1),
+                    assignment_end_at=now + timedelta(hours=3),
+                )
+            )
+
+    # Confirmed vs completed overlap (inserting completed over existing confirmed) rejected
+    cg2_confirmed = shifts.create_assignment(
+        ShiftAssignmentCreate(
+            agency_id=fx["a1"].id,
+            shift_id=fx["sh1"].id,
+            caregiver_id=fx["cg2"].id,
+            status="confirmed",
+            assignment_start_at=now,
+            assignment_end_at=now + timedelta(hours=4),
+        )
+    )
+    assert cg2_confirmed.status == "confirmed"
+    with pytest.raises(IntegrityError):
+        with db_session.begin_nested():
+            shifts.create_assignment(
+                ShiftAssignmentCreate(
+                    agency_id=fx["a1"].id,
+                    shift_id=fx["sh2"].id,
+                    caregiver_id=fx["cg2"].id,
+                    status="completed",
+                    assignment_start_at=now + timedelta(hours=2),
+                    assignment_end_at=now + timedelta(hours=5),
+                )
+            )
+
+    # Cancelled and superseded assignments do NOT block new confirmed scheduling
+    sh3 = shifts.create(
+        ShiftCreate(
+            agency_id=fx["a1"].id,
+            client_id=fx["c1"].id,
+            external_ref="SH-3",
+            start_at=now + timedelta(hours=10),
+            end_at=now + timedelta(hours=14),
+            service_region="North",
+        )
+    )
+    shifts.create_assignment(
+        ShiftAssignmentCreate(
+            agency_id=fx["a1"].id,
+            shift_id=sh3.id,
+            caregiver_id=fx["cg1"].id,
+            status="cancelled",
+            assignment_start_at=now + timedelta(hours=10),
+            assignment_end_at=now + timedelta(hours=14),
+        )
+    )
+    shifts.create_assignment(
+        ShiftAssignmentCreate(
+            agency_id=fx["a1"].id,
+            shift_id=sh3.id,
+            caregiver_id=fx["cg2"].id,
+            status="superseded",
+            assignment_start_at=now + timedelta(hours=10),
+            assignment_end_at=now + timedelta(hours=14),
+        )
+    )
+    # Re-assign cg1 to [now+10h, now+14h) confirmed + cg2 to adjacent [now+4h, now+10h) confirmed
+    reassigned = shifts.create_assignment(
+        ShiftAssignmentCreate(
+            agency_id=fx["a1"].id,
+            shift_id=sh3.id,
+            caregiver_id=fx["cg1"].id,
+            status="confirmed",
+            assignment_start_at=now + timedelta(hours=10),
+            assignment_end_at=now + timedelta(hours=14),
+        )
+    )
+    adjacent = shifts.create_assignment(
+        ShiftAssignmentCreate(
+            agency_id=fx["a1"].id,
+            shift_id=sh3.id,
+            caregiver_id=fx["cg2"].id,
+            status="confirmed",
+            assignment_start_at=now + timedelta(hours=4),
+            assignment_end_at=now + timedelta(hours=10),
+        )
+    )
+    assert isinstance(reassigned, ShiftAssignment)
+    assert adjacent.assignment_start_at == now + timedelta(hours=4)
+
+
+def test_12b_shiftevent_history_prevents_hard_delete_and_allows_soft_status(
+    db_session: Session,
+) -> None:
+    fx = _seed_two_agencies(db_session)
+    events = EventRepository(db_session)
+    now = fx["now"]
+
+    events.record_event(
+        ShiftEventCreate(
+            agency_id=fx["a1"].id,
+            shift_id=fx["sh1"].id,
+            caregiver_id=fx["cg1"].id,
+            event_type="caregiver_cancellation",
+            source="coordinator_ui",
+            idempotency_key="immutable-event-1",
+            occurred_at=now,
+        )
+    )
+
+    # Hard deletion of referenced caregiver blocked (ORM and SQL)
+    with pytest.raises(IntegrityError):
+        with db_session.begin_nested():
+            db_session.delete(fx["cg1"])
+            db_session.flush()
+
+    with pytest.raises(IntegrityError):
+        with db_session.begin_nested():
+            db_session.execute(
+                text("DELETE FROM caregivers WHERE id = :id"),
+                {"id": str(fx["cg1"].id)},
+            )
+
+    # Hard deletion of shift with historical events blocked (no ORM cascade, DB RESTRICT)
+    with pytest.raises(IntegrityError):
+        with db_session.begin_nested():
+            db_session.delete(fx["sh1"])
+            db_session.flush()
+
+    with pytest.raises(IntegrityError):
+        with db_session.begin_nested():
+            db_session.execute(
+                text("DELETE FROM shifts WHERE id = :id"),
+                {"id": str(fx["sh1"].id)},
+            )
+
+    # Soft inactivation and shift archival/cancellation succeed and preserve events
+    fx["cg1"].status = "inactive"
+    fx["sh1"].status = "archived"
+    db_session.flush()
+    remaining_events = db_session.scalars(
+        select(ShiftEvent).where(ShiftEvent.shift_id == fx["sh1"].id)
+    ).all()
+    assert len(remaining_events) == 1
+    assert remaining_events[0].caregiver_id == fx["cg1"].id
 
 
 def test_13_duplicate_cancellation_event_rejected(db_session: Session) -> None:
@@ -570,14 +732,84 @@ def test_16_transaction_rollback_leaves_database_unchanged(pg_engine: Engine) ->
         verify_session.close()
 
 
-def test_17_repeatable_idempotent_seed_execution(db_session: Session) -> None:
+def test_17_repeatable_idempotent_seed_provenance_and_conflict_detection(
+    db_session: Session,
+) -> None:
     dataset = generate_synthetic_dataset(profile_name="small", seed=42)
     service = SeedService(db_session)
 
     first = service.seed_dataset(dataset)
     assert first.idempotent_replay is False
+    assert first.seed_run_id is not None
+    assert first.status == "completed"
     assert first.inserted_counts == dataset.counts()
 
+    stored_run = db_session.get(SeedRun, first.seed_run_id)
+    assert stored_run is not None
+    assert stored_run.dataset_checksum == dataset.checksum
+    assert stored_run.generator_version == dataset.generator_version
+    assert stored_run.completed_at is not None
+
+    # Identical replay returns idempotent_replay=True with zero inserts
     second = service.seed_dataset(dataset)
     assert second.idempotent_replay is True
+    assert second.seed_run_id == first.seed_run_id
     assert all(count == 0 for count in second.inserted_counts.values())
+
+    # Conflicting checksum / generator_version for same (dataset_version, profile, seed) rejected
+    conflicting = replace(dataset, checksum="0" * 64)
+    with pytest.raises(SeedConflictError, match="Conflicting dataset configuration"):
+        service.seed_dataset(conflicting)
+
+
+def test_17b_failed_seed_and_concurrent_seed_executions(pg_engine: Engine) -> None:
+    factory = build_session_factory(pg_engine)
+    dataset = generate_synthetic_dataset(profile_name="small", seed=77)
+
+    # Ensure clean slate for seed=77 / SeedRun tests
+    with session_scope(factory) as s:
+        s.execute(text("DELETE FROM shift_events"))
+        s.execute(text("DELETE FROM shift_assignments"))
+        s.execute(text("DELETE FROM shift_requirements"))
+        s.execute(text("DELETE FROM shifts"))
+        s.execute(text("DELETE FROM caregiver_availability"))
+        s.execute(text("DELETE FROM credentials"))
+        s.execute(text("DELETE FROM caregiver_skills"))
+        s.execute(text("DELETE FROM caregivers"))
+        s.execute(text("DELETE FROM clients"))
+        s.execute(text("DELETE FROM skills"))
+        s.execute(text("DELETE FROM agencies"))
+        s.execute(text("DELETE FROM seed_runs"))
+
+    # Failed seed transaction must NOT persist a completed SeedRun record
+    bad_dataset = replace(dataset, checksum="bad")
+    with pytest.raises(RuntimeError, match="simulated_failure"):
+        with session_scope(factory) as s:
+            SeedService(s).seed_dataset(bad_dataset)
+            raise RuntimeError("simulated_failure")
+
+    with session_scope(factory) as s:
+        assert s.scalars(select(SeedRun)).all() == []
+
+    # Concurrent seed runs with 4 threads must all succeed without duplicates or failures
+    def _worker() -> tuple[bool, int]:
+        with session_scope(factory) as s:
+            report = SeedService(s).seed_dataset(dataset)
+            return report.idempotent_replay, sum(report.inserted_counts.values())
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: _worker(), range(4)))
+
+    non_replays = [r for r in results if not r[0]]
+    replays = [r for r in results if r[0]]
+    assert len(non_replays) == 1
+    assert len(replays) == 3
+    assert non_replays[0][1] == sum(dataset.counts().values())
+    assert all(r[1] == 0 for r in replays)
+
+    with session_scope(factory) as s:
+        runs = s.scalars(select(SeedRun)).all()
+        agencies = s.scalars(select(Agency)).all()
+        assert len(runs) == 1
+        assert runs[0].status == "completed"
+        assert len(agencies) == dataset.counts()["agencies"]

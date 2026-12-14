@@ -1,7 +1,6 @@
 """CLI entrypoint to seed synthetic data idempotently into PostgreSQL."""
 
 import argparse
-import json
 import sys
 
 from app.infrastructure.config import get_settings
@@ -47,7 +46,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     report = run_seed(profile=args.profile, seed=args.seed)
-    print(json.dumps(report.model_dump(), indent=2))
+    print(report.model_dump_json(indent=2))
     return 0
 
 

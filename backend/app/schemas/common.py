@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from typing import Annotated, Any
+from uuid import UUID
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
@@ -42,6 +43,8 @@ class ValidationReport(BaseModel):
 class SeedReport(BaseModel):
     """Reproducible summary emitted by the synthetic data seed pipeline."""
 
+    seed_run_id: UUID | None = None
+    status: str = "completed"
     profile: str
     generator_version: str
     dataset_version: str
