@@ -2,7 +2,7 @@
 
 Build in vertical slices. The timeline is indicative; quality gates determine progress.
 
-## Milestone 0 — Repository reconnaissance and design
+## Milestone 0 — Repository reconnaissance and design (Completed)
 - Inspect repository and current environment.
 - Confirm Python/Node versions and package tooling.
 - Create project skeleton.
@@ -11,12 +11,18 @@ Build in vertical slices. The timeline is indicative; quality gates determine pr
 - Create architecture decision records.
 Acceptance: clean local startup and CI skeleton.
 
-## Milestone 1 — Domain and synthetic data
-- Define Pydantic/domain models.
-- Create Alembic migrations.
-- Seed synthetic agency, clients, caregivers, skills, credentials, availability, shifts.
-- Add data quality validation.
-Acceptance: repeatable seed and domain unit tests.
+## Milestone 0.5 — Environment, LLM Gateway and Database Connectivity (Completed)
+- Secure `SecretStr` settings and secret redaction.
+- Provider-agnostic `LLMGateway` (`fake`, `gemini` via `google-genai`, `groq` via `groq`) with Gemini 3-retry policy, free-tier-gated Groq failover, and per-attempt metrics.
+- SQLAlchemy 2 + psycopg 3 connectivity layer for local Docker PostgreSQL and TLS-enabled Neon.
+Acceptance: mocked gateway/provider tests pass and live connectivity verified.
+
+## Milestone 1 — Domain and synthetic data (Completed)
+- Define Pydantic/domain models and SQLAlchemy 2 ORM entities (11 core tables).
+- Create initial Alembic migration (`0001_initial_domain_schema`) with `btree_gist` exclusion constraints and composite agency-scoped FKs.
+- Seed deterministic synthetic agencies, clients, caregivers, skills, credentials, availability, shifts, assignments, and cancellation events (`small` and `eval` profiles).
+- Add data quality validation and PostgreSQL integration tests.
+Acceptance: repeatable seed, clean empty-DB migration, and domain/PostgreSQL tests pass.
 
 ## Milestone 2 — Core API
 - CRUD for shifts, caregivers, availability.

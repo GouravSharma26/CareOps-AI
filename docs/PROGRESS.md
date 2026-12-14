@@ -3,8 +3,8 @@
 Antigravity must update this file after every meaningful work session.
 
 ## Current status
-- Phase: Milestone 0.5 complete (ready for Milestone 1 review)
-- Current milestone: Milestone 0.5 — Environment, LLM Gateway and Database Connectivity (Completed)
+- Phase: Milestone 1 complete (awaiting Milestone 2 authorization)
+- Current milestone: Milestone 1 — SQLAlchemy Domain Models, Alembic Migrations and Synthetic Data Pipeline (Completed)
 - Last updated: 2026-12-14
 - Current git commit: main (linked to origin: https://github.com/GouravSharma26/CareOps-AI.git)
 
@@ -15,7 +15,7 @@ Antigravity must update this file after every meaningful work session.
 - [x] Secure environment config & secret redaction (Milestone 0.5)
 - [x] LLM gateway (`fake`, `gemini`, `groq`) & connectivity verified (Milestone 0.5)
 - [x] SQLAlchemy 2 + psycopg 3 connectivity verified for local PG & Neon (Milestone 0.5)
-- [ ] Synthetic data model
+- [x] Synthetic data model (11 SQLAlchemy 2 entities, Alembic `0001`, Pydantic schemas, repositories, deterministic `small`/`eval` seed CLI)
 - [ ] Core API
 - [ ] Deterministic candidate matching
 - [ ] Compliance engine
@@ -31,17 +31,19 @@ Antigravity must update this file after every meaningful work session.
 - [ ] Deployment and observability
 
 ## Current blockers
-- `gemini-3.8-flash` experienced upstream `503`/`504` high demand; initial primary model updated to verified `gemini-3.5-flash-lite` with `GEMINI_MAX_RETRIES=3` and automatic Groq failover (`openai/gpt-oss-20b`) gated by `GROQ_FREE_TIER_VERIFIED` when `LLM_ALLOW_PAID_USAGE=false`.
+- None for local development. Neon schema migration intentionally deferred pending human approval of migration plan.
 
 ## Human decisions pending
-- Confirm Groq free-tier status for `openai/gpt-oss-20b` in your Groq Console (`GROQ_FREE_TIER_VERIFIED=true` in `.env`) before enabling live Groq failover in non-mocked runs, and confirm authorization for Milestone 1.
+- Confirm Groq free-tier status for `openai/gpt-oss-20b` (`GROQ_FREE_TIER_VERIFIED=true`) before live Groq failover.
+- Authorize **Milestone 2 — Core operational APIs** (and approve when/if Alembic `0001` should be applied to Neon).
 
 ## Latest test results
+- `.\.venv\Scripts\alembic.exe -c backend/alembic.ini upgrade head` / `downgrade base` / `upgrade head` / `check` -> passed (`No new upgrade operations detected`).
+- `.\.venv\Scripts\python.exe -m app.simulation.seed --profile small --seed 42` (twice) -> first run inserted all 11 entity types; second run inserted `0` (`idempotent_replay=true`).
 - `.\.venv\Scripts\ruff.exe check backend` -> passed (0 errors).
-- `.\.venv\Scripts\ruff.exe format --check backend` -> passed (39 files formatted).
-- `.\.venv\Scripts\mypy.exe backend/app` -> passed (0 issues in 33 source files).
-- `.\.venv\Scripts\pytest.exe backend/tests -v` -> 44 passed, 1 skipped (opt-in live DB test).
-- Live checks: Local Docker PostgreSQL `SELECT 1` -> ok (`2198ms`); Neon PostgreSQL `SELECT 1` (SSL) -> ok (`6739ms`); Gemini `gemini-3.5-flash-lite` structured call -> ok (`4374ms`); Groq `openai/gpt-oss-20b` structured call -> ok (`535ms`).
+- `.\.venv\Scripts\ruff.exe format --check backend` -> passed (74 files formatted).
+- `.\.venv\Scripts\mypy.exe backend/app` -> passed (0 issues in 64 source files).
+- `.\.venv\Scripts\pytest.exe backend/tests -v` -> 57 passed, 1 skipped (opt-in live Neon/local DB check).
 
 ## Next action
-Review Milestone 0.5 report and authorize **Milestone 1 — SQLAlchemy domain models, Alembic migrations, and synthetic data pipeline**.
+Review Milestone 1 completion report and authorize **Milestone 2 — Core operational APIs**.

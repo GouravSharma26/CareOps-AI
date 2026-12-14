@@ -69,9 +69,14 @@
 - No secrets committed.
 - Docs updated.
 
-## 4. Test doubles
+## 4. Test doubles & PostgreSQL integration setup
 
-Use deterministic fake LLM provider for most tests. Use live LLM integration tests only as opt-in tests requiring configured credentials and human-approved cost. Never make CI depend on a paid provider.
+Use deterministic fake LLM provider (`LLM_PROVIDER=fake`) for all unit tests and CI. Use live LLM or Neon integration tests only as opt-in tests (`CAREOPS_RUN_LIVE_TESTS=1`) requiring configured credentials and human-approved cost. Never make CI depend on a paid provider.
+
+PostgreSQL model, constraint, and migration tests (`backend/tests/test_postgres_models_and_migrations.py`, marked `@pytest.mark.postgres`):
+- Run against a dedicated local/CI PostgreSQL test database (`careops_ai_test`) created empty, migrated via `alembic upgrade head`, verified with `downgrade base` -> `upgrade head`, and explicitly guarded to refuse running against Neon/SSL or non-local hosts.
+- Run offline unit tests only: `pytest backend/tests -m "not postgres" -v`.
+- Run PostgreSQL integration tests: `pytest backend/tests -m postgres -v`.
 
 ## 5. Acceptance test: primary workflow
 

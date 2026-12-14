@@ -8,8 +8,30 @@ on:
 
 jobs:
   backend:
-    name: Backend Lint, Typecheck & Tests
+    name: Backend Lint, Typecheck, Migrations & Tests
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: careops
+          POSTGRES_PASSWORD: careops_ci_only
+          POSTGRES_DB: careops_ai
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U careops -d careops_ai"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      APP_ENV: test
+      DATABASE_URL: postgresql+psycopg://careops:careops_ci_only@localhost:5432/careops_ai
+      TEST_DATABASE_URL: postgresql+psycopg://careops:careops_ci_only@localhost:5432/careops_ai
+      LLM_PROVIDER: fake
+      LLM_FALLBACK_ENABLED: "false"
+      LLM_ALLOW_PAID_USAGE: "false"
+      SIMULATOR_MODE: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -26,8 +48,16 @@ jobs:
           ruff format --check backend
       - name: Type check (mypy)
         run: mypy backend/app
-      - name: Run unit tests (pytest)
-        run: pytest backend/tests -v
+      - name: Run unit tests (offline)
+        run: pytest backend/tests -m "not postgres" -v
+      - name: Run Alembic migrations
+        run: alembic -c backend/alembic.ini upgrade head
+      - name: Run PostgreSQL integration tests
+        run: pytest backend/tests -m postgres -v
+      - name: Verify idempotent synthetic seeding
+        run: |
+          python -m app.simulation.seed --profile small --seed 42
+          python -m app.simulation.seed --profile small --seed 42
 
   frontend:
     name: Frontend Lint, Typecheck, Tests & Build

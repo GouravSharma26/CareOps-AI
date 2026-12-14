@@ -18,3 +18,5 @@
 | Host port conflicts on local Docker | Container bind failure on default 5432/8000 | Parameterized host ports in `docker-compose.yml` via `.env` overrides |
 | Gemini preview/flash upstream 503/504 spikes | Single model ID unavailable under demand | Configurable `GEMINI_MODEL` + `GEMINI_LITE_MODEL`, bounded retries, `HttpRetryOptions(attempts=1)` |
 | Neon free-tier cold start (~6-7s) | Initial DB connection latency/timeout | `pool_pre_ping=True`, `connect_timeout=10`, conservative pooling, SSL `require` |
+| `btree_gist` extension dependency | Migration failure if extension unavailable | `CREATE EXTENSION IF NOT EXISTS btree_gist` in Alembic `0001`; verified on Postgres 16 |
+| Integration test DB recreation | Accidental reset of remote DB | Integration harness strictly rejects Neon/SSL or non-local hosts |

@@ -36,8 +36,32 @@ A deployed application in which an agency coordinator can simulate a caregiver c
 
 The first end-to-end vertical slice is the priority. Secondary documentation and care-note workflows must not delay a reliable shift-recovery MVP.
 
-## Quick local verification (Milestone 0.5)
+## Quick local setup, migrations, seeding & tests (Milestone 1)
 
 - **LLM gateway & providers:** [`docs/LLM_PROVIDER_GUIDE.md`](docs/LLM_PROVIDER_GUIDE.md) and [`docs/FREE_TIER_LIMITATIONS.md`](docs/FREE_TIER_LIMITATIONS.md)
-- **Backend checks (offline CI mode):** `.\.venv\Scripts\ruff.exe check backend`, `.\.venv\Scripts\mypy.exe backend/app`, `.\.venv\Scripts\pytest.exe backend/tests -v`
-- **Local containers:** `docker compose up -d --build` (uses local `.env` overrides; keep `.env` untracked)
+- **Local containers (PostgreSQL, Redis, API, Frontend):**
+  ```powershell
+  docker compose up -d --build
+  ```
+- **Install Python environment (Windows):**
+  ```powershell
+  python -m venv .venv
+  .\.venv\Scripts\pip.exe install -e ".[dev]"
+  ```
+- **Run Alembic database migrations (against local `DATABASE_URL`):**
+  ```powershell
+  .\.venv\Scripts\alembic.exe -c backend/alembic.ini upgrade head
+  ```
+- **Seed deterministic synthetic data (idempotent):**
+  ```powershell
+  .\.venv\Scripts\python.exe -m app.simulation.seed --profile small --seed 42
+  .\.venv\Scripts\python.exe -m app.simulation.seed --profile eval --seed 42
+  ```
+- **Lint, typecheck, and run unit + PostgreSQL integration tests:**
+  ```powershell
+  .\.venv\Scripts\ruff.exe check backend
+  .\.venv\Scripts\ruff.exe format --check backend
+  .\.venv\Scripts\mypy.exe backend/app
+  .\.venv\Scripts\pytest.exe backend/tests -v
+  ```
+- **Unit tests only (no PostgreSQL required):** `.\.venv\Scripts\pytest.exe backend/tests -m "not postgres" -v`

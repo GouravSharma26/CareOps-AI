@@ -60,4 +60,15 @@ Record significant decisions here. Each ADR should include: context, options, de
 **Status:** Accepted
 **Date:** 2026-12-14
 
+## ADR-010 — Composite Agency-Scoped Foreign Keys and PostgreSQL `btree_gist` Overlap Exclusion
+**Context:** Milestone 1 requires strict cross-agency tenant isolation, multi-caregiver shift support, duplicate cancellation prevention, and database-level protection against overlapping confirmed caregiver assignments.
+**Options:**
+1. Enforce cross-agency checks and overlapping-assignment checks only in Python services.
+2. Enforce composite `UNIQUE (id, agency_id)` foreign keys across tenant-owned entities, partial unique indexes for active `(shift_id, caregiver_id)` pairs and cancellation events, and a PostgreSQL `EXCLUDE USING gist` constraint (`excl_caregiver_confirmed_overlap`) backed by `btree_gist`.
+**Decision:** Implement Option 2 in ORM models and Alembic migration `0001_initial_domain_schema` alongside Pydantic and service-layer validation.
+**Rationale:** Prevents cross-tenant linkage, double-booking, and duplicate cancellations even under concurrent transactions or direct database writes, while preserving multi-caregiver shifts and historical cancelled/superseded records.
+**Consequences:** PostgreSQL requires the `btree_gist` extension (standard in `postgres:16-alpine` and supported by Neon); integration tests run against real PostgreSQL rather than SQLite alone.
+**Status:** Accepted (Milestone 1)
+**Date:** 2026-12-14
+
 Add future ADRs; do not silently change these decisions.
