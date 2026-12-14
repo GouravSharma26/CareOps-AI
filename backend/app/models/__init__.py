@@ -6,10 +6,12 @@ from app.models.base import Base
 from app.models.caregiver import Caregiver
 from app.models.client import Client
 from app.models.credential import Credential
+from app.models.idempotency import IdempotencyRecord
 from app.models.seed_run import SeedRun
 from app.models.shift import Shift, ShiftAssignment, ShiftRequirement
 from app.models.shift_event import ShiftEvent
 from app.models.skill import CaregiverSkill, Skill
+from app.models.user import User, UserSession
 
 __all__ = [
     "Agency",
@@ -19,10 +21,13 @@ __all__ = [
     "CaregiverSkill",
     "Client",
     "Credential",
+    "IdempotencyRecord",
     "SeedRun",
     "Shift",
     "ShiftAssignment",
     "ShiftEvent",
     "ShiftRequirement",
     "Skill",
+    "User",
+    "UserSession",
 ]

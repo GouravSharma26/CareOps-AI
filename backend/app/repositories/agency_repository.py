@@ -42,3 +42,24 @@ class AgencyRepository:
         """List agencies ordered by slug."""
         stmt = select(Agency).order_by(Agency.slug).limit(limit).offset(offset)
         return list(self._session.scalars(stmt))
+
+    def update(
+        self,
+        agency: Agency,
+        *,
+        name: str | None = None,
+        timezone: str | None = None,
+        status: str | None = None,
+        settings_json: dict[str, object] | None = None,
+    ) -> Agency:
+        """Apply partial updates to an existing agency and flush."""
+        if name is not None:
+            agency.name = name
+        if timezone is not None:
+            agency.timezone = timezone
+        if status is not None:
+            agency.status = status
+        if settings_json is not None:
+            agency.settings_json = dict(settings_json)
+        self._session.flush()
+        return agency

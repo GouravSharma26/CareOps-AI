@@ -7,7 +7,7 @@ append-only immutability on `shift_events`.
 
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models.shift_event import ShiftEvent
@@ -68,3 +68,30 @@ class EventRepository:
             .order_by(ShiftEvent.occurred_at)
         )
         return list(self._session.scalars(stmt))
+
+    def list_and_count_for_shift(
+        self,
+        *,
+        agency_id: UUID,
+        shift_id: UUID,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[ShiftEvent], int]:
+        """Return paginated chronological events for an agency-scoped shift."""
+        filters = [ShiftEvent.agency_id == agency_id, ShiftEvent.shift_id == shift_id]
+        total = int(
+            self._session.scalar(select(func.count()).select_from(ShiftEvent).where(*filters)) or 0
+        )
+        stmt = (
+            select(ShiftEvent)
+            .where(*filters)
+            .order_by(ShiftEvent.occurred_at.asc(), ShiftEvent.id.asc())
+            .limit(limit)
+            .offset(offset)
+        )
+        return list(self._session.scalars(stmt)), total
+
+    def count_for_agency(self, agency_id: UUID) -> int:
+        """Count immutable shift events recorded for an agency."""
+        stmt = select(func.count()).select_from(ShiftEvent).where(ShiftEvent.agency_id == agency_id)
+        return int(self._session.scalar(stmt) or 0)

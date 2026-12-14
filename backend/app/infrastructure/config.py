@@ -39,6 +39,9 @@ class Settings(BaseSettings):
     neon_database_url: SecretStr | None = None
     redis_url: SecretStr = Field(default=SecretStr("redis://localhost:6379/0"))
     auth_secret_key: SecretStr = Field(default=SecretStr("local-dev-only-change-before-staging"))
+    auth_access_token_expire_minutes: int = Field(default=30, ge=1, le=1440)
+    auth_login_rate_limit_max_attempts: int = Field(default=10, ge=1, le=1000)
+    auth_login_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
 
     # LLM provider & budget controls
     llm_provider: ProviderName = "fake"

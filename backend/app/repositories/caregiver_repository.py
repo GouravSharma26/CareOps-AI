@@ -1,9 +1,10 @@
 """Agency-scoped caregiver, skill, credential, and availability repository."""
 
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models.availability import CaregiverAvailability
@@ -67,6 +68,56 @@ class CaregiverRepository:
         )
         return list(self._session.scalars(stmt))
 
+    def list_and_count_for_agency(
+        self,
+        agency_id: UUID,
+        *,
+        status: str | None = None,
+        home_region: str | None = None,
+        search: str | None = None,
+        sort_by: Literal["synthetic_code", "display_name", "created_at", "home_region"] = (
+            "synthetic_code"
+        ),
+        sort_order: Literal["asc", "desc"] = "asc",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[Caregiver], int]:
+        """Return filtered, sorted, paginated caregivers and total match count."""
+        filters: list[ColumnElement[bool]] = [Caregiver.agency_id == agency_id]
+        if status is not None:
+            filters.append(Caregiver.status == status)
+        if home_region is not None:
+            filters.append(Caregiver.home_region == home_region)
+        if search:
+            pattern = f"%{search.strip()}%"
+            filters.append(
+                or_(
+                    Caregiver.display_name.ilike(pattern),
+                    Caregiver.synthetic_code.ilike(pattern),
+                    Caregiver.home_region.ilike(pattern),
+                )
+            )
+
+        count_stmt = select(func.count()).select_from(Caregiver).where(*filters)
+        total = int(self._session.scalar(count_stmt) or 0)
+
+        sort_column = {
+            "synthetic_code": Caregiver.synthetic_code,
+            "display_name": Caregiver.display_name,
+            "created_at": Caregiver.created_at,
+            "home_region": Caregiver.home_region,
+        }[sort_by]
+        order_expr = sort_column.desc() if sort_order == "desc" else sort_column.asc()
+
+        stmt = (
+            select(Caregiver)
+            .where(*filters)
+            .order_by(order_expr, Caregiver.id.asc())
+            .limit(limit)
+            .offset(offset)
+        )
+        return list(self._session.scalars(stmt)), total
+
     def create_skill(self, payload: SkillCreate, *, entity_id: UUID | None = None) -> Skill:
         """Create an agency-scoped skill definition."""
         skill = Skill(
@@ -84,6 +135,26 @@ class CaregiverRepository:
         """Fetch an agency-scoped skill by code."""
         stmt = select(Skill).where(Skill.agency_id == agency_id, Skill.code == code)
         return self._session.scalar(stmt)
+
+    def list_skills_for_agency(
+        self,
+        agency_id: UUID,
+        *,
+        search: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[Skill], int]:
+        """List agency-scoped skills with optional search and total count."""
+        filters: list[ColumnElement[bool]] = [Skill.agency_id == agency_id]
+        if search:
+            pattern = f"%{search.strip()}%"
+            filters.append(or_(Skill.code.ilike(pattern), Skill.name.ilike(pattern)))
+
+        total = int(
+            self._session.scalar(select(func.count()).select_from(Skill).where(*filters)) or 0
+        )
+        stmt = select(Skill).where(*filters).order_by(Skill.code.asc()).limit(limit).offset(offset)
+        return list(self._session.scalars(stmt)), total
 
     def add_caregiver_skill(
         self, payload: CaregiverSkillCreate, *, entity_id: UUID | None = None
@@ -165,6 +236,35 @@ class CaregiverRepository:
         )
         return list(self._session.scalars(stmt))
 
+    def list_credentials_for_caregiver(
+        self,
+        *,
+        agency_id: UUID,
+        caregiver_id: UUID,
+        status: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[Credential], int]:
+        """List all credentials for an agency-scoped caregiver with optional status filter."""
+        filters: list[ColumnElement[bool]] = [
+            Credential.agency_id == agency_id,
+            Credential.caregiver_id == caregiver_id,
+        ]
+        if status is not None:
+            filters.append(Credential.status == status)
+
+        total = int(
+            self._session.scalar(select(func.count()).select_from(Credential).where(*filters)) or 0
+        )
+        stmt = (
+            select(Credential)
+            .where(*filters)
+            .order_by(Credential.expires_at.asc(), Credential.id.asc())
+            .limit(limit)
+            .offset(offset)
+        )
+        return list(self._session.scalars(stmt)), total
+
     def add_availability(
         self, payload: AvailabilityCreate, *, entity_id: UUID | None = None
     ) -> CaregiverAvailability:
@@ -182,6 +282,16 @@ class CaregiverRepository:
         self._session.flush()
         return window
 
+    def get_availability_by_id(
+        self, *, agency_id: UUID, availability_id: UUID
+    ) -> CaregiverAvailability | None:
+        """Fetch an availability window strictly scoped by `agency_id`."""
+        stmt = select(CaregiverAvailability).where(
+            CaregiverAvailability.id == availability_id,
+            CaregiverAvailability.agency_id == agency_id,
+        )
+        return self._session.scalar(stmt)
+
     def list_availability(
         self, *, agency_id: UUID, caregiver_id: UUID
     ) -> list[CaregiverAvailability]:
@@ -195,3 +305,35 @@ class CaregiverRepository:
             .order_by(CaregiverAvailability.start_at)
         )
         return list(self._session.scalars(stmt))
+
+    def list_availability_and_count(
+        self,
+        *,
+        agency_id: UUID,
+        caregiver_id: UUID,
+        availability_status: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[CaregiverAvailability], int]:
+        """List availability windows for a caregiver with status filter and total count."""
+        filters: list[ColumnElement[bool]] = [
+            CaregiverAvailability.agency_id == agency_id,
+            CaregiverAvailability.caregiver_id == caregiver_id,
+        ]
+        if availability_status is not None:
+            filters.append(CaregiverAvailability.availability_status == availability_status)
+
+        total = int(
+            self._session.scalar(
+                select(func.count()).select_from(CaregiverAvailability).where(*filters)
+            )
+            or 0
+        )
+        stmt = (
+            select(CaregiverAvailability)
+            .where(*filters)
+            .order_by(CaregiverAvailability.start_at.asc(), CaregiverAvailability.id.asc())
+            .limit(limit)
+            .offset(offset)
+        )
+        return list(self._session.scalars(stmt)), total

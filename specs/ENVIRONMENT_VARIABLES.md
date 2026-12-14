@@ -8,6 +8,14 @@
 | NEON_DATABASE_URL | Optional | Remote Neon PostgreSQL connection for connectivity/hosted checks | Yes |
 | REDIS_URL | Yes | Redis connection | Yes |
 | AUTH_SECRET_KEY | Yes outside isolated tests | Signing secret (must be >=32 chars and non-dev in staging/production) | Yes |
+| AUTH_ACCESS_TOKEN_EXPIRE_MINUTES | Optional | Short-lived JWT access token lifetime in minutes (default `30`) | No |
+| AUTH_LOGIN_RATE_LIMIT_MAX_ATTEMPTS | Optional | Failed/total login attempts allowed per IP+email window (default `10`) | No |
+| AUTH_LOGIN_RATE_LIMIT_WINDOW_SECONDS | Optional | Login sliding-window rate-limit interval in seconds (default `60`) | No |
+| BOOTSTRAP_ADMIN_EMAIL | For CLI bootstrap | Explicit administrator email used by `python -m app.cli.bootstrap_admin` | No |
+| BOOTSTRAP_ADMIN_PASSWORD | For CLI bootstrap | Explicit initial administrator password (`>=12` chars; never defaulted) | Yes |
+| BOOTSTRAP_ADMIN_NAME | Optional for CLI | Display name for the bootstrapped administrator | No |
+| BOOTSTRAP_ADMIN_AGENCY_SLUG | For CLI bootstrap | Target agency slug for `bootstrap_admin` | No |
+| BOOTSTRAP_ADMIN_AGENCY_NAME | Optional for CLI | Agency display name if creating the agency during bootstrap | No |
 | LLM_PROVIDER | Yes | Primary LLM adapter (`fake`, `gemini`, or `groq`) | No |
 | LLM_MODEL | Yes | Default model identifier (used when provider-specific model is unset) | No |
 | LLM_FALLBACK_PROVIDER | Optional | Fallback LLM adapter (`fake`, `gemini`, or `groq`) | No |
