@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Barrier
 from urllib.parse import urlparse, urlunparse
 from uuid import UUID
 
@@ -119,9 +120,13 @@ def api_test_env() -> Iterator[tuple[Engine, Settings, TestClient]]:
 
 
 def _login_headers(client: TestClient, email: str, password: str) -> dict[str, str]:
-    resp = client.post("/api/v1/auth/login", json={"email": email, "password": password})
+    resp = client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": password, "delivery_mode": "bearer"},
+    )
     assert resp.status_code == 200, resp.text
     token = resp.json()["access_token"]
+    assert token
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -151,21 +156,51 @@ def test_01_bootstrap_admin_and_auth_session_lifecycle(
         assert user_row.password_hash.startswith("$argon2id$")
         assert "NorthstarAdminPass" not in user_row.password_hash
 
-    # Unauthenticated request -> 401
+    # Unauthenticated request -> 401 with no-store cache headers
     unauth_me = client.get("/api/v1/auth/me")
     assert unauth_me.status_code == 401
     assert unauth_me.json()["error"]["code"] == "UNAUTHORIZED"
+    assert "no-store" in unauth_me.headers.get("cache-control", "")
 
     # Malformed token -> 401
     bad_me = client.get("/api/v1/auth/me", headers={"Authorization": "Bearer invalid.jwt.value"})
     assert bad_me.status_code == 401
 
-    # Valid login -> 200 + token
-    login_resp = client.post(
+    # Browser login (default delivery_mode="cookie") must NOT return access_token in JSON
+    browser_login = client.post(
         "/api/v1/auth/login",
+        headers={"Origin": "http://localhost:5173"},
         json={"email": "admin.a@northstar.synthetic", "password": "NorthstarAdminPass#2026"},
     )
+    assert browser_login.status_code == 200
+    assert "access_token" not in browser_login.json()
+    assert "no-store" in browser_login.headers.get("cache-control", "")
+
+    # Even if delivery_mode="bearer" is sent alongside an Origin header, raw JWT is suppressed
+    origin_bearer_attempt = client.post(
+        "/api/v1/auth/login",
+        headers={"Origin": "http://localhost:5173"},
+        json={
+            "email": "admin.a@northstar.synthetic",
+            "password": "NorthstarAdminPass#2026",
+            "delivery_mode": "bearer",
+        },
+    )
+    assert origin_bearer_attempt.status_code == 200
+    assert "access_token" not in origin_bearer_attempt.json()
+
+    # Non-browser explicit Bearer login -> 200 + access_token + no-store headers
+    login_resp = client.post(
+        "/api/v1/auth/login",
+        json={
+            "email": "admin.a@northstar.synthetic",
+            "password": "NorthstarAdminPass#2026",
+            "delivery_mode": "bearer",
+        },
+    )
     assert login_resp.status_code == 200
+    assert "no-store" in login_resp.headers.get("cache-control", "")
+    assert login_resp.headers.get("pragma") == "no-cache"
     body = login_resp.json()
     assert body["user"]["role"] == "admin"
     assert body["user"]["agency_name"] == "Northstar Home Care"
@@ -174,11 +209,13 @@ def test_01_bootstrap_admin_and_auth_session_lifecycle(
     headers = {"Authorization": f"Bearer {body['access_token']}"}
     me_resp = client.get("/api/v1/auth/me", headers=headers)
     assert me_resp.status_code == 200
+    assert "no-store" in me_resp.headers.get("cache-control", "")
     assert me_resp.json()["email"] == "admin.a@northstar.synthetic"
 
     # Logout revokes session -> subsequent /auth/me fails 401
     logout_resp = client.post("/api/v1/auth/logout", headers=headers)
     assert logout_resp.status_code == 200
+    assert "no-store" in logout_resp.headers.get("cache-control", "")
     assert logout_resp.json()["revoked"] is True
 
     revoked_me = client.get("/api/v1/auth/me", headers=headers)
@@ -603,7 +640,10 @@ def test_04_shift_cancellation_idempotency_archive_and_concurrency(
         },
     )
 
+    cancel_barrier = Barrier(2)
+
     def _fire_cancel() -> tuple[int, bool, str]:
+        cancel_barrier.wait()
         resp = client.post(
             f"/api/v1/shifts/{shift2['id']}/cancel",
             headers={**coord_a, "Idempotency-Key": "concurrent-cancel-key"},
@@ -622,7 +662,10 @@ def test_04_shift_cancellation_idempotency_archive_and_concurrency(
     assert r1[2] == r2[2]
 
     # Concurrent PATCH optimistic concurrency on shift2: 1 succeeds, 1 gets 409 CONFLICT
+    patch_barrier = Barrier(2)
+
     def _fire_patch() -> int:
+        patch_barrier.wait()
         resp = client.patch(
             f"/api/v1/shifts/{shift2['id']}",
             headers=coord_a,
@@ -631,8 +674,10 @@ def test_04_shift_cancellation_idempotency_archive_and_concurrency(
         return resp.status_code
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        p1 = pool.submit(_fire_patch).result()
-        p2 = pool.submit(_fire_patch).result()
+        pf1 = pool.submit(_fire_patch)
+        pf2 = pool.submit(_fire_patch)
+        p1 = pf1.result()
+        p2 = pf2.result()
 
     assert sorted([p1, p2]) == [200, 409]
 
@@ -695,3 +740,446 @@ def test_04_shift_cancellation_idempotency_archive_and_concurrency(
         assert len(AgencyRepository(verify_session).list_all()) == 2
         agency_obj = verify_session.get(Agency, UUID(client_a["agency_id"]))
         assert isinstance(agency_obj, Agency)
+
+
+def test_05_concurrent_atomic_optimistic_concurrency_across_versioned_entities(
+    api_test_env: tuple[Engine, Settings, TestClient],
+) -> None:
+    engine, _settings, client = api_test_env
+    admin_a = _login_headers(client, "admin.a@northstar.synthetic", "NorthstarAdminPass#2026")
+    coord_a = _login_headers(client, "coord.a@northstar.synthetic", "CoordinatorPass#2026")
+
+    # 1. Concurrent Caregiver PATCH race with Barrier synchronization
+    cg = client.get("/api/v1/caregivers", headers=coord_a).json()["items"][0]
+    cg_version = cg["version"]
+    cg_barrier = Barrier(2)
+
+    def _patch_caregiver(suffix: str) -> tuple[int, dict[str, object]]:
+        cg_barrier.wait()
+        resp = client.patch(
+            f"/api/v1/caregivers/{cg['id']}",
+            headers=coord_a,
+            json={"version": cg_version, "display_name": f"Caregiver Race {suffix}"},
+        )
+        return resp.status_code, resp.json()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_patch_caregiver, "One")
+        f2 = pool.submit(_patch_caregiver, "Two")
+        r1 = f1.result()
+        r2 = f2.result()
+
+    assert sorted([r1[0], r2[0]]) == [200, 409]
+    winner = r1[1] if r1[0] == 200 else r2[1]
+    assert winner["version"] == cg_version + 1
+    cg_after = client.get(f"/api/v1/caregivers/{cg['id']}", headers=coord_a).json()
+    assert cg_after["version"] == cg_version + 1
+    assert cg_after["display_name"] == winner["display_name"]
+
+    # 2. Concurrent Availability PATCH race with Barrier synchronization
+    av = client.get(f"/api/v1/caregivers/{cg['id']}/availability", headers=coord_a).json()["items"][
+        0
+    ]
+    av_version = av["version"]
+    av_barrier = Barrier(2)
+
+    def _patch_availability(new_status: str) -> tuple[int, dict[str, object]]:
+        av_barrier.wait()
+        resp = client.patch(
+            f"/api/v1/availability/{av['id']}",
+            headers=coord_a,
+            json={"version": av_version, "availability_status": new_status},
+        )
+        return resp.status_code, resp.json()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        af1 = pool.submit(_patch_availability, "available")
+        af2 = pool.submit(_patch_availability, "tentative")
+        ar1 = af1.result()
+        ar2 = af2.result()
+
+    assert sorted([ar1[0], ar2[0]]) == [200, 409]
+    av_winner = ar1[1] if ar1[0] == 200 else ar2[1]
+    assert av_winner["version"] == av_version + 1
+
+    # 3. Concurrent User deactivation race + atomic same-transaction session revocation
+    from app.models.user import UserSession
+    from app.services.auth_service import AuthService
+
+    target_user = client.post(
+        "/api/v1/users",
+        headers=admin_a,
+        json={
+            "email": "race.user@northstar.synthetic",
+            "display_name": "Race Condition User",
+            "role": "researcher",
+            "password": "RaceUserStrongPass#2026",
+        },
+    ).json()
+    assert target_user["version"] == 1
+    race_user_headers = _login_headers(
+        client, "race.user@northstar.synthetic", "RaceUserStrongPass#2026"
+    )
+    assert client.get("/api/v1/auth/me", headers=race_user_headers).status_code == 200
+
+    factory = build_session_factory(engine)
+    with pytest.raises(RuntimeError, match="simulated"):
+        with session_scope(factory) as rollback_session:
+            svc = AuthService(rollback_session, _settings)
+
+            def _failing_revoke(**_kwargs: object) -> None:
+                raise RuntimeError("simulated session revocation failure")
+
+            svc._users.revoke_all_for_user = _failing_revoke  # type: ignore[method-assign]
+            svc.update_user_status(
+                agency_id=UUID(target_user["agency_id"]),
+                user_id=UUID(target_user["id"]),
+                status="inactive",
+                expected_version=1,
+            )
+
+    with Session(engine) as check_sess:
+        reloaded_u = check_sess.get(User, UUID(target_user["id"]))
+        assert reloaded_u is not None and reloaded_u.version == 1 and reloaded_u.status == "active"
+
+    user_barrier = Barrier(2)
+
+    def _deactivate_user() -> tuple[int, dict[str, object]]:
+        user_barrier.wait()
+        resp = client.patch(
+            f"/api/v1/users/{target_user['id']}",
+            headers=admin_a,
+            json={"status": "inactive", "version": 1},
+        )
+        return resp.status_code, resp.json()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        uf1 = pool.submit(_deactivate_user)
+        uf2 = pool.submit(_deactivate_user)
+        ur1 = uf1.result()
+        ur2 = uf2.result()
+
+    assert sorted([ur1[0], ur2[0]]) == [200, 409]
+    user_winner = ur1[1] if ur1[0] == 200 else ur2[1]
+    assert user_winner["version"] == 2 and user_winner["status"] == "inactive"
+    assert client.get("/api/v1/auth/me", headers=race_user_headers).status_code == 401
+    with Session(engine) as verify_sess:
+        active_sess = verify_sess.scalar(
+            select(UserSession).where(
+                UserSession.user_id == UUID(target_user["id"]),
+                UserSession.revoked_at.is_(None),
+            )
+        )
+        assert active_sess is None
+
+    # 4. Concurrent direct PostgreSQL service sessions racing on Shift update
+    from app.services.operational_service import OperationalService
+
+    shift_items = client.get("/api/v1/shifts", headers=coord_a).json()["items"]
+    shift = next(item for item in shift_items if item["status"] != "archived")
+    shift_id = UUID(shift["id"])
+    agency_id = UUID(shift["agency_id"])
+    current_shift_ver = int(shift["version"])
+    shift_barrier = Barrier(2)
+
+    def _service_shift_race(urgency: str) -> str:
+        with session_scope(factory) as session:
+            shift_barrier.wait()
+            try:
+                updated = OperationalService(session).update_shift(
+                    agency_id=agency_id,
+                    shift_id=shift_id,
+                    expected_version=current_shift_ver,
+                    urgency=urgency,
+                )
+                return f"ok:{updated.version}:{updated.urgency}"
+            except ConflictError:
+                return "conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        sf1 = pool.submit(_service_shift_race, "low")
+        sf2 = pool.submit(_service_shift_race, "medium")
+        sr1 = sf1.result()
+        sr2 = sf2.result()
+
+    assert sorted([sr1, sr2])[0] == "conflict"
+    assert sorted([sr1, sr2])[1].startswith(f"ok:{current_shift_ver + 1}:")
+
+    # 5. Concurrent Shift archival race with Barrier synchronization (no double increment)
+    client_a = client.get("/api/v1/clients", headers=coord_a).json()["items"][0]
+    arch_shift = client.post(
+        "/api/v1/shifts",
+        headers=coord_a,
+        json={
+            "client_id": client_a["id"],
+            "external_ref": "SHF-A-ARCH-RACE",
+            "start_at": datetime(2026, 12, 24, 9, 0, tzinfo=UTC).isoformat(),
+            "end_at": datetime(2026, 12, 24, 13, 0, tzinfo=UTC).isoformat(),
+            "service_region": "Central",
+            "status": "scheduled",
+        },
+    ).json()
+    arch_barrier = Barrier(2)
+
+    def _archive_race() -> tuple[int, dict[str, object]]:
+        arch_barrier.wait()
+        resp = client.post(
+            f"/api/v1/shifts/{arch_shift['id']}/archive",
+            headers=coord_a,
+            json={"version": 1},
+        )
+        return resp.status_code, resp.json()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        arf1 = pool.submit(_archive_race)
+        arf2 = pool.submit(_archive_race)
+        ar_res1 = arf1.result()
+        ar_res2 = arf2.result()
+
+    assert sorted([ar_res1[0], ar_res2[0]]) == [200, 409]
+    arch_winner = ar_res1[1] if ar_res1[0] == 200 else ar_res2[1]
+    assert arch_winner["status"] == "archived"
+    assert arch_winner["version"] == 2
+    assert (
+        client.post(
+            f"/api/v1/shifts/{arch_shift['id']}/assignments",
+            headers=coord_a,
+            json={
+                "caregiver_id": cg["id"],
+                "status": "proposed",
+                "assignment_start_at": datetime(2026, 12, 24, 9, 0, tzinfo=UTC).isoformat(),
+                "assignment_end_at": datetime(2026, 12, 24, 13, 0, tzinfo=UTC).isoformat(),
+            },
+        ).status_code
+        == 409
+    )
+
+
+def test_06_cookie_csrf_logout_generic_login_errors_and_user_pagination(
+    api_test_env: tuple[Engine, Settings, TestClient],
+) -> None:
+    _engine, test_settings, api_client = api_test_env
+    get_login_rate_limiter().reset()
+
+    # Generic login failure messages (missing account vs wrong password vs inactive account)
+    missing_resp = api_client.post(
+        "/api/v1/auth/login",
+        json={"email": "nobody@northstar.synthetic", "password": "SomePassword#2026"},
+    )
+    wrong_pw_resp = api_client.post(
+        "/api/v1/auth/login",
+        json={"email": "coord.a@northstar.synthetic", "password": "WrongPassword#2026"},
+    )
+    assert missing_resp.status_code == 401
+    assert wrong_pw_resp.status_code == 401
+    assert missing_resp.json()["error"]["message"] == "Invalid email or password"
+    assert wrong_pw_resp.json()["error"]["message"] == "Invalid email or password"
+
+    # Spoofed X-Forwarded-For does not bypass IP rate limit when trusted_proxy_ips is empty
+    get_login_rate_limiter().reset()
+    for idx in range(5):
+        r = api_client.post(
+            "/api/v1/auth/login",
+            headers={"X-Forwarded-For": f"203.0.113.{10 + idx}"},
+            json={"email": "victim.ip@northstar.synthetic", "password": "wrong"},
+        )
+        assert r.status_code == 401
+    blocked = api_client.post(
+        "/api/v1/auth/login",
+        headers={"X-Forwarded-For": "198.51.100.250"},
+        json={"email": "victim.ip@northstar.synthetic", "password": "wrong"},
+    )
+    assert blocked.status_code == 429
+    get_login_rate_limiter().reset()
+
+    # Dedicated TestClient to verify pure HttpOnly cookie + Origin + CSRF lifecycle
+    cookie_app = create_app(test_settings)
+    with TestClient(cookie_app) as browser:
+        login_resp = browser.post(
+            "/api/v1/auth/login",
+            headers={"Origin": "http://localhost:5173"},
+            json={"email": "coord.a@northstar.synthetic", "password": "CoordinatorPass#2026"},
+        )
+        assert login_resp.status_code == 200
+        assert "access_token" not in login_resp.json()
+        assert "no-store" in login_resp.headers.get("cache-control", "")
+        csrf_token = login_resp.json()["csrf_token"]
+        assert csrf_token
+        assert test_settings.auth_session_cookie_name in login_resp.cookies
+        assert test_settings.auth_csrf_cookie_name in login_resp.cookies
+
+        set_cookie_headers = login_resp.headers.get_list("set-cookie")
+        session_cookie_header = next(
+            h
+            for h in set_cookie_headers
+            if h.startswith(f"{test_settings.auth_session_cookie_name}=")
+        )
+        assert "httponly" in session_cookie_header.lower()
+        assert "samesite=lax" in session_cookie_header.lower()
+
+        # GET /auth/me works via cookie alone and restores CSRF token
+        me_resp = browser.get("/api/v1/auth/me")
+        assert me_resp.status_code == 200
+        assert "no-store" in me_resp.headers.get("cache-control", "")
+        assert me_resp.json()["csrf_token"] == csrf_token
+
+        # State-changing POST with cookie but untrusted Origin -> 403 FORBIDDEN
+        bad_origin = browser.post(
+            "/api/v1/clients",
+            headers={"Origin": "https://evil.example", "X-CSRF-Token": csrf_token},
+            json={
+                "synthetic_code": "CL-BAD-ORIGIN",
+                "display_name": "Evil Origin Client",
+                "service_region": "North",
+                "service_address_synthetic": "200 Maple St",
+            },
+        )
+        assert bad_origin.status_code == 403
+        assert bad_origin.json()["error"]["message"] == "Untrusted request origin"
+
+        # State-changing POST with untrusted Referer (when Origin omitted) -> 403 FORBIDDEN
+        bad_referer = browser.post(
+            "/api/v1/clients",
+            headers={"Referer": "https://evil.example/form", "X-CSRF-Token": csrf_token},
+            json={
+                "synthetic_code": "CL-BAD-REF",
+                "display_name": "Evil Referer Client",
+                "service_region": "North",
+                "service_address_synthetic": "200 Maple St",
+            },
+        )
+        assert bad_referer.status_code == 403
+
+        # State-changing POST with cookie + trusted Origin but NO X-CSRF-Token -> 403 FORBIDDEN
+        no_csrf = browser.post(
+            "/api/v1/clients",
+            headers={"Origin": "http://localhost:5173"},
+            json={
+                "synthetic_code": "CL-CSRF-FAIL",
+                "display_name": "Blocked Client",
+                "service_region": "North",
+                "service_address_synthetic": "200 Maple St",
+            },
+        )
+        assert no_csrf.status_code == 403
+        assert no_csrf.json()["error"]["code"] == "FORBIDDEN"
+
+        # State-changing POST with wrong X-CSRF-Token -> 403 FORBIDDEN
+        bad_csrf = browser.post(
+            "/api/v1/clients",
+            headers={"Origin": "http://localhost:5173", "X-CSRF-Token": "invalid-csrf-token"},
+            json={
+                "synthetic_code": "CL-CSRF-FAIL-2",
+                "display_name": "Blocked Client 2",
+                "service_region": "North",
+                "service_address_synthetic": "201 Maple St",
+            },
+        )
+        assert bad_csrf.status_code == 403
+
+        # State-changing POST with trusted Origin + valid X-CSRF-Token succeeds
+        ok_csrf = browser.post(
+            "/api/v1/clients",
+            headers={"Origin": "http://localhost:5173", "X-CSRF-Token": csrf_token},
+            json={
+                "synthetic_code": "CL-CSRF-OK",
+                "display_name": "Cookie Auth Client",
+                "service_region": "North",
+                "service_address_synthetic": "202 Maple St",
+            },
+        )
+        assert ok_csrf.status_code == 201
+
+        # Logout requires valid CSRF token + Origin on cookie auth, revokes session & clears cookies
+        logout_no_csrf = browser.post(
+            "/api/v1/auth/logout",
+            headers={"Origin": "http://localhost:5173"},
+        )
+        assert logout_no_csrf.status_code == 403
+
+        old_session_cookie = browser.cookies.get(test_settings.auth_session_cookie_name)
+        assert old_session_cookie is not None
+
+        logout_ok = browser.post(
+            "/api/v1/auth/logout",
+            headers={"Origin": "http://localhost:5173", "X-CSRF-Token": csrf_token},
+        )
+        assert logout_ok.status_code == 200
+        assert browser.get("/api/v1/auth/me").status_code == 401
+
+        # Even if client replays old session cookie + old CSRF token, server DB revocation rejects
+        browser.cookies.set(test_settings.auth_session_cookie_name, old_session_cookie)
+        browser.cookies.set(test_settings.auth_csrf_cookie_name, csrf_token)
+        assert browser.get("/api/v1/auth/me").status_code == 401
+        replay_mutation = browser.post(
+            "/api/v1/clients",
+            headers={"Origin": "http://localhost:5173", "X-CSRF-Token": csrf_token},
+            json={
+                "synthetic_code": "CL-REPLAY",
+                "display_name": "Replayed Client",
+                "service_region": "North",
+                "service_address_synthetic": "203 Maple St",
+            },
+        )
+        assert replay_mutation.status_code == 401
+
+    # Staging/production cookie policy: Secure; SameSite=None and Origin required on mutations
+    prod_settings = Settings(
+        app_env="staging",
+        database_url=test_settings.database_url,
+        auth_secret_key=test_settings.auth_secret_key,
+        cors_origins="https://careops-ai.pages.dev",
+    )
+    with TestClient(
+        create_app(prod_settings), base_url="https://api.render.example"
+    ) as prod_client:
+        prod_login = prod_client.post(
+            "/api/v1/auth/login",
+            headers={"Origin": "https://careops-ai.pages.dev"},
+            json={"email": "coord.a@northstar.synthetic", "password": "CoordinatorPass#2026"},
+        )
+        assert prod_login.status_code == 200
+        prod_csrf = prod_login.json()["csrf_token"]
+        prod_cookie_hdr = next(
+            h
+            for h in prod_login.headers.get_list("set-cookie")
+            if h.startswith(f"{prod_settings.auth_session_cookie_name}=")
+        )
+        assert "httponly" in prod_cookie_hdr.lower()
+        assert "secure" in prod_cookie_hdr.lower()
+        assert "samesite=none" in prod_cookie_hdr.lower()
+
+        missing_origin = prod_client.post(
+            "/api/v1/clients",
+            headers={"X-CSRF-Token": prod_csrf},
+            json={
+                "synthetic_code": "CL-NO-ORIGIN",
+                "display_name": "No Origin Prod",
+                "service_region": "North",
+                "service_address_synthetic": "204 Maple St",
+            },
+        )
+        assert missing_origin.status_code == 403
+
+    # DB-level User pagination & filtering (admin.a, coord.a, race.user, researcher.a => 4 users)
+    admin_headers = _login_headers(
+        api_client, "admin.a@northstar.synthetic", "NorthstarAdminPass#2026"
+    )
+    page1 = api_client.get("/api/v1/users?limit=2&offset=0", headers=admin_headers)
+    assert page1.status_code == 200
+    assert "no-store" in page1.headers.get("cache-control", "")
+    assert len(page1.json()["items"]) == 2
+    assert page1.json()["pagination"] == {"total": 4, "limit": 2, "offset": 0}
+
+    page2 = api_client.get("/api/v1/users?limit=2&offset=2", headers=admin_headers)
+    assert page2.status_code == 200
+    assert len(page2.json()["items"]) == 2
+    assert page2.json()["pagination"] == {"total": 4, "limit": 2, "offset": 2}
+    assert {u["id"] for u in page1.json()["items"]}.isdisjoint(
+        {u["id"] for u in page2.json()["items"]}
+    )
+
+    filtered = api_client.get("/api/v1/users?role=coordinator", headers=admin_headers)
+    assert filtered.status_code == 200
+    assert filtered.json()["pagination"]["total"] == 1
+    assert filtered.json()["items"][0]["email"] == "coord.a@northstar.synthetic"

@@ -104,4 +104,15 @@ Record significant decisions here. Each ADR should include: context, options, de
 **Status:** Accepted (Milestone 2)
 **Date:** 2026-12-14
 
+## ADR-014 — Milestone 2.1 API Hardening (Atomic SQL Version Checks, Cookie/CSRF/Origin Browser Sessions, JWT `iss`/`aud`, & Bounded Rate Limits)
+**Context:** Independent security and concurrency audit of Milestone 2 required DB-level conditional `UPDATE ... WHERE version = expected_version`, elimination of browser `sessionStorage` and raw JWT exposure in browser JSON, `Origin` + CSRF checks, JWT `iss`/`aud` claims, constant-path missing-user Argon2 verification, bounded multi-key rate limits with trusted proxy validation, and SQL user pagination.
+**Options:**
+1. Retain `sessionStorage` tokens and ORM-side version comparisons.
+2. Execute atomic conditional SQL `UPDATE ... WHERE id = :id AND agency_id = :agency_id AND version = :expected_version RETURNING *` across all versioned updates (`Caregiver`, `CaregiverAvailability`, `Shift`, `ShiftAssignment`, `Credential`, `User`) with `FOR UPDATE` shift-assignment lock; enforce configurable `iss`/`aud` claims and dummy Argon2 verification on missing-user login paths; move browser sessions to `HttpOnly` cookies (`Secure; SameSite=None` in cross-origin Cloudflare Pages/Render production, `SameSite=Lax` locally), omit `access_token` from browser JSON responses, validate trusted `Origin`/`Referer` + session-bound HMAC `X-CSRF-Token` on cookie mutations, emit `Cache-Control: no-store` on `/auth*` and `/users*`; enforce bounded (`AUTH_RATE_LIMIT_MAX_KEYS`) independent IP/account/combo rate limits with `TRUSTED_PROXY_IPS`; and paginate `/users` in SQL.
+**Decision:** Implement Option 2 without requiring new database migrations.
+**Rationale:** Prevents lost updates under concurrent PostgreSQL sessions, prevents JS token theft, enforces defense-in-depth CSRF/Origin guarantees, closes user-enumeration/timing oracles, bounds rate-limiter memory against key-rotation DoS, and preserves Bearer API clients cleanly.
+**Consequences:** Cross-origin Pages/Render deployments remain subject to browser third-party cookie privacy policies and require real-domain testing before claiming production browser compatibility (or unification under a shared parent domain/BFF).
+**Status:** Accepted (Milestone 2.1)
+**Date:** 2026-12-14
+
 Add future ADRs; do not silently change these decisions.

@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
   AgencySummary,
   ApiError,
@@ -9,9 +9,8 @@ import {
   fetchShifts,
   loginRequest,
   logoutRequest,
+  updateShiftUrgency,
 } from "./api";
-
-const TOKEN_STORAGE_KEY = "careops_access_token";
 
 const ROLE_LABELS: Record<AuthenticatedUser["role"], string> = {
   admin: "Agency Administrator",
@@ -19,65 +18,52 @@ const ROLE_LABELS: Record<AuthenticatedUser["role"], string> = {
   researcher: "Researcher",
 };
 
-function readStoredToken(): string | null {
-  try {
-    return window.sessionStorage.getItem(TOKEN_STORAGE_KEY);
-  } catch {
-    return null;
-  }
-}
-
-function writeStoredToken(token: string | null): void {
-  try {
-    if (token === null) {
-      window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-    } else {
-      window.sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
-    }
-  } catch {
-    // Ignore storage unavailability in restricted contexts
-  }
-}
-
 export function App() {
-  const [token, setToken] = useState<string | null>(() => readStoredToken());
   const [user, setUser] = useState<AuthenticatedUser | null>(null);
+  const [csrfToken, setCsrfToken] = useState<string | null>(null);
   const [summary, setSummary] = useState<AgencySummary | null>(null);
   const [shifts, setShifts] = useState<ShiftItem[]>([]);
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [loading, setLoading] = useState<boolean>(Boolean(readStoredToken()));
+  const [loading, setLoading] = useState<boolean>(true);
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const wasAuthenticatedRef = useRef(false);
 
-  const handleUnauthorized = useCallback((message?: string) => {
-    writeStoredToken(null);
-    setToken(null);
+  const clearAuthenticatedState = useCallback((message?: string) => {
+    wasAuthenticatedRef.current = false;
     setUser(null);
+    setCsrfToken(null);
     setSummary(null);
     setShifts([]);
-    setErrorMessage(
-      message ?? "Your session has expired or was revoked. Please sign in again.",
-    );
+    if (message !== undefined) {
+      setErrorMessage(message);
+    }
   }, []);
 
   const loadAuthenticatedWorkspace = useCallback(
-    async (activeToken: string) => {
+    async (notifyOnUnauthorized: boolean) => {
       setLoading(true);
       try {
-        const [me, agencySummary, shiftList] = await Promise.all([
-          fetchMe(activeToken),
-          fetchAgencySummary(activeToken),
-          fetchShifts(activeToken, 5),
+        const me = await fetchMe();
+        const [agencySummary, shiftList] = await Promise.all([
+          fetchAgencySummary(),
+          fetchShifts(5),
         ]);
+        wasAuthenticatedRef.current = true;
         setUser(me);
+        setCsrfToken(me.csrf_token ?? null);
         setSummary(agencySummary);
         setShifts(shiftList.items);
         setErrorMessage(null);
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
-          handleUnauthorized("Session expired or unauthorized. Please sign in again.");
+          clearAuthenticatedState(
+            notifyOnUnauthorized
+              ? "Session expired or unauthorized. Please sign in again."
+              : undefined,
+          );
         } else {
           setErrorMessage(
             err instanceof Error ? err.message : "Failed to load agency operational data.",
@@ -87,16 +73,12 @@ export function App() {
         setLoading(false);
       }
     },
-    [handleUnauthorized],
+    [clearAuthenticatedState],
   );
 
   useEffect(() => {
-    if (!token) {
-      setLoading(false);
-      return;
-    }
-    void loadAuthenticatedWorkspace(token);
-  }, [token, loadAuthenticatedWorkspace]);
+    void loadAuthenticatedWorkspace(false);
+  }, [loadAuthenticatedWorkspace]);
 
   async function handleLoginSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -104,18 +86,18 @@ export function App() {
     setErrorMessage(null);
     try {
       const result = await loginRequest(email.trim(), password);
-      writeStoredToken(result.access_token);
-      setToken(result.access_token);
+      wasAuthenticatedRef.current = true;
       setUser(result.user);
+      setCsrfToken(result.csrf_token);
       setPassword("");
       const [agencySummary, shiftList] = await Promise.all([
-        fetchAgencySummary(result.access_token),
-        fetchShifts(result.access_token, 5),
+        fetchAgencySummary(),
+        fetchShifts(5),
       ]);
       setSummary(agencySummary);
       setShifts(shiftList.items);
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
+      if (err instanceof ApiError) {
         setErrorMessage(err.message);
       } else {
         setErrorMessage(err instanceof Error ? err.message : "Unable to sign in.");
@@ -126,19 +108,27 @@ export function App() {
   }
 
   async function handleLogout() {
-    if (token) {
-      try {
-        await logoutRequest(token);
-      } catch {
-        // Always clear local session even if backend session was already invalidated
+    try {
+      await logoutRequest(csrfToken);
+    } catch {
+      // Clear local session view even if server cookie already expired or was revoked
+    }
+    clearAuthenticatedState(undefined);
+    setErrorMessage(null);
+  }
+
+  async function handleEscalateShift(shift: ShiftItem) {
+    setErrorMessage(null);
+    try {
+      const updated = await updateShiftUrgency(shift.id, shift.version, "critical", csrfToken);
+      setShifts((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        clearAuthenticatedState("Session expired or unauthorized. Please sign in again.");
+      } else {
+        setErrorMessage(err instanceof Error ? err.message : "Failed to update shift urgency.");
       }
     }
-    writeStoredToken(null);
-    setToken(null);
-    setUser(null);
-    setSummary(null);
-    setShifts([]);
-    setErrorMessage(null);
   }
 
   return (
@@ -326,21 +316,19 @@ export function App() {
             }}
           >
             <h2 style={{ margin: 0, fontSize: "1.15rem" }}>Operational Records</h2>
-            {token ? (
-              <button
-                type="button"
-                onClick={() => void loadAuthenticatedWorkspace(token)}
-                style={{
-                  padding: "0.35rem 0.8rem",
-                  borderRadius: "6px",
-                  border: "1px solid #cbd5e1",
-                  background: "#fff",
-                  cursor: "pointer",
-                }}
-              >
-                Refresh
-              </button>
-            ) : null}
+            <button
+              type="button"
+              onClick={() => void loadAuthenticatedWorkspace(wasAuthenticatedRef.current)}
+              style={{
+                padding: "0.35rem 0.8rem",
+                borderRadius: "6px",
+                border: "1px solid #cbd5e1",
+                background: "#fff",
+                cursor: "pointer",
+              }}
+            >
+              Refresh
+            </button>
           </div>
 
           {summary ? (
@@ -396,6 +384,7 @@ export function App() {
                   <th style={{ padding: "0.5rem 0.25rem" }}>Region</th>
                   <th style={{ padding: "0.5rem 0.25rem" }}>Status</th>
                   <th style={{ padding: "0.5rem 0.25rem" }}>Urgency</th>
+                  <th style={{ padding: "0.5rem 0.25rem" }}>Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -407,6 +396,28 @@ export function App() {
                     <td style={{ padding: "0.5rem 0.25rem" }}>{shift.service_region}</td>
                     <td style={{ padding: "0.5rem 0.25rem" }}>{shift.status}</td>
                     <td style={{ padding: "0.5rem 0.25rem" }}>{shift.urgency}</td>
+                    <td style={{ padding: "0.5rem 0.25rem" }}>
+                      {user.role !== "researcher" &&
+                      shift.status !== "archived" &&
+                      shift.urgency !== "critical" ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleEscalateShift(shift)}
+                          style={{
+                            padding: "0.25rem 0.6rem",
+                            borderRadius: "4px",
+                            border: "1px solid #cbd5e1",
+                            background: "#fff",
+                            cursor: "pointer",
+                            fontSize: "0.8rem",
+                          }}
+                        >
+                          Escalate
+                        </button>
+                      ) : (
+                        "—"
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>
