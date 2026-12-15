@@ -7,6 +7,8 @@ from uuid import UUID
 
 RuleOutcome = Literal["pass", "fail", "unknown"]
 SolverMode = Literal["ortools_cpsat", "greedy_baseline"]
+SolverTerminationStatus = Literal["OPTIMAL", "FEASIBLE", "INFEASIBLE", "UNKNOWN", "MODEL_INVALID"]
+CoverageOutcome = Literal["full", "partial", "uncovered"]
 
 DEFAULT_BASELINE_CREDENTIALS: tuple[str, ...] = ("CPR_FIRST_AID", "BACKGROUND_CHECK")
 
@@ -32,7 +34,7 @@ class CredentialRequirementSpec:
 
 @dataclass(frozen=True)
 class ExistingAssignmentSpan:
-    """Confirmed, completed, or active assignment interval affecting overlap/hours."""
+    """Confirmed or completed assignment interval & region affecting overlap/hours/travel."""
 
     assignment_id: UUID
     shift_id: UUID
@@ -40,6 +42,7 @@ class ExistingAssignmentSpan:
     status: str
     start_at: datetime
     end_at: datetime
+    service_region: str = ""
 
 
 @dataclass(frozen=True)
@@ -118,6 +121,7 @@ class CandidateComplianceResult:
     preference_score: int
     continuity_visits: int
     skill_bonus: int
+    weekly_slices: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -143,3 +147,43 @@ class ShiftComplianceSummary:
     unknown_by_rule: dict[str, int]
     candidates: list[CandidateComplianceResult]
     uncovered_explanation: str | None
+
+
+def resolve_shift_credential_specs(
+    *,
+    agency_settings: dict[str, Any] | None,
+    explicit_requirements: list[tuple[str, bool]],
+) -> list[CredentialRequirementSpec]:
+    """Resolve explicit shift credential policy or agency/default baseline consistently."""
+    if explicit_requirements:
+        return sorted(
+            [
+                CredentialRequirementSpec(credential_type=ct.strip(), is_mandatory=bool(mand))
+                for ct, mand in explicit_requirements
+            ],
+            key=lambda s: (s.credential_type, not s.is_mandatory),
+        )
+    default_creds = (
+        agency_settings.get("required_credentials") if isinstance(agency_settings, dict) else None
+    )
+    if isinstance(default_creds, list) and all(isinstance(x, str) for x in default_creds):
+        baseline_types = tuple(default_creds)
+    else:
+        baseline_types = DEFAULT_BASELINE_CREDENTIALS
+    return [
+        CredentialRequirementSpec(credential_type=ct, is_mandatory=True)
+        for ct in sorted(baseline_types)
+    ]
+
+
+def compute_credential_policy_hash(specs: list[CredentialRequirementSpec]) -> str:
+    """Compute canonical SHA-256 hash representing a shift's active credential policy."""
+    import hashlib
+    import json
+
+    canonical = [
+        {"credential_type": s.credential_type.strip(), "is_mandatory": bool(s.is_mandatory)}
+        for s in sorted(specs, key=lambda x: (x.credential_type.strip(), not x.is_mandatory))
+    ]
+    encoded = json.dumps(canonical, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()

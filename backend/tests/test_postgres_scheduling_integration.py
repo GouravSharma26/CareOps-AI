@@ -2,9 +2,12 @@
 
 import os
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Barrier
 from urllib.parse import urlparse, urlunparse
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
@@ -13,17 +16,24 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.cli.bootstrap_admin import bootstrap_admin_from_env
+from app.domain.scheduling.retrieval import CandidateRetrievalEngine
 from app.evaluation.scheduling_benchmark import build_problems_from_agency_db
 from app.infrastructure.config import Settings, get_settings
 from app.infrastructure.db import dispose_cached_engines, normalize_psycopg_url, requires_ssl
 from app.main import create_app
 from app.models.agency import Agency
+from app.models.availability import CaregiverAvailability
+from app.models.caregiver import Caregiver
+from app.models.client import Client
 from app.models.scheduling import SchedulingRecommendation
 from app.models.shift import Shift, ShiftAssignment
+from app.services.errors import ConflictError
 from app.services.rate_limit import get_login_rate_limiter
+from app.services.scheduling_service import SchedulingService
 from app.simulation.seed import run_seed
 
 pytestmark = pytest.mark.postgres
@@ -73,6 +83,8 @@ def sched_test_env() -> Iterator[tuple[Engine, Settings, TestClient, dict[str, o
 
     cfg = Config(str(_ALEMBIC_INI))
     cfg.set_main_option("sqlalchemy.url", test_db_url)
+    command.upgrade(cfg, "head")
+    command.downgrade(cfg, "0005")
     command.upgrade(cfg, "head")
     command.downgrade(cfg, "0004")
     command.upgrade(cfg, "head")
@@ -228,7 +240,7 @@ def test_01_retrieval_recall_and_agency_scoped_candidates(
     assert cand_body["retrieved_count"] >= cand_body["eligible_count"] >= 0
     assert cand_body["candidates"]
     for item in cand_body["candidates"]:
-        assert len(item["rule_checks"]) == 8
+        assert len(item["rule_checks"]) == 9
 
     # Cross-agency candidate lookup is strictly isolated (404)
     cross_resp = client.get(
@@ -384,5 +396,408 @@ def test_04_batch_optimize_and_agency_benchmark_endpoints(
     assert bench["ortools_cpsat"]["retrieval_recall"] == 1.0
     assert (
         bench["ortools_cpsat"]["objective_breakdown"]["total_objective"]
-        <= bench["greedy"]["objective_breakdown"]["total_objective"]
+        <= (bench["greedy"]["objective_breakdown"]["total_objective"])
     )
+
+
+def test_05_concurrent_recommendation_serialization_and_unique_active_index(
+    sched_test_env: tuple[Engine, Settings, TestClient, dict[str, object]],
+) -> None:
+    engine, _settings, _client, ctx = sched_test_env
+    agency_a_id = UUID(str(ctx["agency_a_id"]))
+    shift_a_id = UUID(str(ctx["open_shift_a_id"]))
+
+    with Session(engine) as session:
+        initial_assignments = session.scalar(select(func.count()).select_from(ShiftAssignment))
+
+    # 1) Database partial unique index rejects two active rows for the same shift
+    with Session(engine) as session:
+        with pytest.raises(IntegrityError):
+            session.add(
+                SchedulingRecommendation(
+                    agency_id=agency_a_id,
+                    shift_id=shift_a_id,
+                    solver_mode="ortools_cpsat",
+                    solver_termination_status="OPTIMAL",
+                    coverage_outcome="full",
+                    status="proposed",
+                    shift_version_snapshot=1,
+                    credential_policy_hash="test",
+                    required_slots=1,
+                    filled_slots=1,
+                    objective_value=0,
+                    objective_breakdown_json={},
+                    compliance_summary_json={},
+                    recommendations_json={},
+                    infeasibility_reason=None,
+                    explanation_summary="duplicate active test",
+                    runtime_ms=1.0,
+                    created_by_actor="test",
+                )
+            )
+            session.flush()
+        session.rollback()
+
+    # 2) Barrier-synchronized concurrent single-shift recommendation generation leaves 1 active row
+    barrier = Barrier(2)
+
+    def _worker(mode: str) -> str:
+        barrier.wait(timeout=10)
+        with Session(engine) as session:
+            rec = SchedulingService(session).generate_shift_recommendation(
+                agency_id=agency_a_id,
+                shift_id=shift_a_id,
+                actor_id=f"thread:{mode}",
+                solver_mode=mode,  # type: ignore[arg-type]
+                persist=True,
+            )
+            return str(rec.id)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_worker, "ortools_cpsat")
+        f2 = pool.submit(_worker, "greedy_baseline")
+        id1 = f1.result(timeout=20)
+        id2 = f2.result(timeout=20)
+    assert id1 != id2
+
+    with Session(engine) as session:
+        active_count = session.scalar(
+            select(func.count())
+            .select_from(SchedulingRecommendation)
+            .where(
+                SchedulingRecommendation.shift_id == shift_a_id,
+                SchedulingRecommendation.status.in_(
+                    ("proposed", "partial", "uncovered", "infeasible")
+                ),
+            )
+        )
+        assert active_count == 1
+        assert session.scalar(select(func.count()).select_from(ShiftAssignment)) == (
+            initial_assignments
+        )
+
+    # 3) Concurrent batch recommendation generation leaves at most 1 active row per shift
+    batch_barrier = Barrier(2)
+
+    def _batch_worker(mode: str) -> UUID:
+        batch_barrier.wait(timeout=10)
+        with Session(engine) as session:
+            res = SchedulingService(session).optimize_batch(
+                agency_id=agency_a_id,
+                actor_id=f"batch:{mode}",
+                solver_mode=mode,  # type: ignore[arg-type]
+                persist=True,
+            )
+            return res.batch_run_id
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        b1 = pool.submit(_batch_worker, "ortools_cpsat")
+        b2 = pool.submit(_batch_worker, "greedy_baseline")
+        b1.result(timeout=20)
+        b2.result(timeout=20)
+
+    with Session(engine) as session:
+        rows = session.execute(
+            select(SchedulingRecommendation.shift_id, func.count())
+            .where(
+                SchedulingRecommendation.agency_id == agency_a_id,
+                SchedulingRecommendation.status.in_(
+                    ("proposed", "partial", "uncovered", "infeasible")
+                ),
+            )
+            .group_by(SchedulingRecommendation.shift_id)
+        ).all()
+        assert rows
+        assert all(cnt == 1 for _sid, cnt in rows)
+
+
+def test_06_freshness_version_credential_policy_and_atomic_batch_rollback(
+    sched_test_env: tuple[Engine, Settings, TestClient, dict[str, object]],
+) -> None:
+    engine, _settings, client, ctx = sched_test_env
+    agency_a_id = UUID(str(ctx["agency_a_id"]))
+    shift_a_id = UUID(str(ctx["open_shift_a_id"]))
+    shift_a2_id = UUID(str(ctx["open_shift_a2_id"]))
+    assert shift_a_id != shift_a2_id
+
+    coord_headers = _login_bearer(
+        client, "sched.coord.a@northstar.synthetic", "SchedCoordPass#2026"
+    )
+
+    # 1) Generating a fresh recommendation, then adding a credential requirement supersedes it
+    rec_resp = client.post(
+        f"/api/v1/shifts/{shift_a_id}/recommendations",
+        headers=coord_headers,
+        json={"solver_mode": "ortools_cpsat", "persist": True},
+    )
+    assert rec_resp.status_code == 201
+    rec_id = UUID(rec_resp.json()["id"])
+
+    add_cred = client.post(
+        f"/api/v1/shifts/{shift_a_id}/credential-requirements",
+        headers=coord_headers,
+        json={"credential_type": "DEMENTIA_CERT", "is_mandatory": True},
+    )
+    assert add_cred.status_code == 201
+    with Session(engine) as session:
+        rec_row = session.get(SchedulingRecommendation, rec_id)
+        assert rec_row is not None
+        assert rec_row.status == "superseded"
+
+    # 2) Re-generate active proposal, then test interleaved credential change mid-flight
+    with Session(engine) as session:
+        baseline_rec = SchedulingService(session).generate_shift_recommendation(
+            agency_id=agency_a_id,
+            shift_id=shift_a_id,
+            actor_id="coord:freshness",
+            persist=True,
+        )
+        assert baseline_rec.id is not None
+
+    def _inject_cred_mid_flight(_sids: list[UUID]) -> None:
+        with Session(engine) as other:
+            SchedulingService(other).add_shift_credential_requirement(
+                agency_id=agency_a_id,
+                shift_id=shift_a_id,
+                credential_type="INTERLEAVED_CERT",
+                is_mandatory=True,
+            )
+
+    with Session(engine) as session:
+        with pytest.raises(ConflictError, match="Credential policy"):
+            SchedulingService(session).generate_shift_recommendation(
+                agency_id=agency_a_id,
+                shift_id=shift_a_id,
+                actor_id="coord:stale-cred",
+                persist=True,
+                before_persist_hook=_inject_cred_mid_flight,
+            )
+
+    # 3) Interleaved shift modification between retrieval & persistence -> 409 Conflict, rolls back
+    def _bump_shift_version_mid_flight(_sids: list[UUID]) -> None:
+        with Session(engine) as other:
+            sh = other.scalar(
+                select(Shift).where(Shift.id == shift_a_id, Shift.agency_id == agency_a_id)
+            )
+            assert sh is not None
+            sh.version += 1
+            other.commit()
+
+    with Session(engine) as session:
+        with pytest.raises(ConflictError, match="modified concurrently"):
+            SchedulingService(session).generate_shift_recommendation(
+                agency_id=agency_a_id,
+                shift_id=shift_a_id,
+                actor_id="coord:stale-version",
+                persist=True,
+                before_persist_hook=_bump_shift_version_mid_flight,
+            )
+
+    # 4) Failure during batch persistence rolls back the ENTIRE batch (first shift NOT persisted!)
+    with Session(engine) as session:
+        before_total = session.scalar(select(func.count()).select_from(SchedulingRecommendation))
+
+    def _fail_second_shift_in_batch(sids: list[UUID]) -> None:
+        assert len(sids) >= 2
+        with Session(engine) as other:
+            sh = other.scalar(
+                select(Shift).where(Shift.id == sids[-1], Shift.agency_id == agency_a_id)
+            )
+            assert sh is not None
+            sh.version += 1
+            other.commit()
+
+    with Session(engine) as session:
+        with pytest.raises(ConflictError):
+            SchedulingService(session).optimize_batch(
+                agency_id=agency_a_id,
+                actor_id="coord:atomic-batch-fail",
+                shift_ids=[shift_a_id, shift_a2_id],
+                persist=True,
+                before_persist_hook=_fail_second_shift_in_batch,
+            )
+
+    with Session(engine) as session:
+        after_total = session.scalar(select(func.count()).select_from(SchedulingRecommendation))
+        assert after_total == before_total
+
+
+def test_07_sql_coarse_filtering_historical_per_shift_continuity_and_null_recall(
+    sched_test_env: tuple[Engine, Settings, TestClient, dict[str, object]],
+) -> None:
+    engine, _settings, _client, ctx = sched_test_env
+    agency_a_id = UUID(str(ctx["agency_a_id"]))
+    shift_a2_id = UUID(str(ctx["open_shift_a2_id"]))
+
+    with Session(engine) as session:
+        # 1) Empty ground-truth eligible set (shift_a2_id requires TB_SCREEN) -> recall is None
+        problems_empty, recall_empty = build_problems_from_agency_db(
+            session=session, agency_id=agency_a_id, shift_ids=[shift_a2_id]
+        )
+        assert problems_empty
+        assert recall_empty is None
+
+        # 2) Build a fresh active caregiver + client timeline testing:
+        #    - SQL coarse filter excluding inactive caregivers
+        #    - Per-shift continuity counting ONLY confirmed/completed shifts BEFORE target start
+        cg = session.scalar(
+            select(Caregiver).where(
+                Caregiver.agency_id == agency_a_id, Caregiver.status == "active"
+            )
+        )
+        client_row = session.scalar(select(Client).where(Client.agency_id == agency_a_id))
+        assert cg is not None and client_row is not None
+
+        t0 = datetime(2027, 1, 10, 12, 0, tzinfo=UTC)
+        # Make an inactive caregiver in same agency -> must NOT appear in narrowed coarse retrieval
+        inactive_cg = Caregiver(
+            id=uuid4(),
+            agency_id=agency_a_id,
+            synthetic_code="CG-INACTIVE-SQL",
+            display_name="Inactive SQL Test",
+            synthetic_phone="+1-555-0199",
+            status="inactive",
+            home_region=client_row.service_region,
+            max_weekly_minutes=2400,
+        )
+        session.add(inactive_cg)
+        session.flush()
+
+        # Target shifts t1 (+10d) and t2 (+14d) for same client
+        sh_t1 = Shift(
+            id=uuid4(),
+            agency_id=agency_a_id,
+            client_id=client_row.id,
+            external_ref="SH-CONT-T1",
+            start_at=t0 + timedelta(days=10),
+            end_at=t0 + timedelta(days=10, hours=3),
+            timezone="America/New_York",
+            service_region=client_row.service_region,
+            status="uncovered",
+            urgency="high",
+            required_staff_count=1,
+        )
+        sh_t2 = Shift(
+            id=uuid4(),
+            agency_id=agency_a_id,
+            client_id=client_row.id,
+            external_ref="SH-CONT-T2",
+            start_at=t0 + timedelta(days=14),
+            end_at=t0 + timedelta(days=14, hours=3),
+            timezone="America/New_York",
+            service_region=client_row.service_region,
+            status="uncovered",
+            urgency="high",
+            required_staff_count=1,
+        )
+        # Historical visit BEFORE t1 (+9d), BETWEEN t1 & t2 (+12d), and AFTER t2 (+16d)
+        sh_past1 = Shift(
+            id=uuid4(),
+            agency_id=agency_a_id,
+            client_id=client_row.id,
+            external_ref="SH-CONT-PAST1",
+            start_at=t0 + timedelta(days=9),
+            end_at=t0 + timedelta(days=9, hours=3),
+            timezone="America/New_York",
+            service_region=client_row.service_region,
+            status="completed",
+            urgency="low",
+            required_staff_count=1,
+        )
+        sh_mid = Shift(
+            id=uuid4(),
+            agency_id=agency_a_id,
+            client_id=client_row.id,
+            external_ref="SH-CONT-MID",
+            start_at=t0 + timedelta(days=12),
+            end_at=t0 + timedelta(days=12, hours=3),
+            timezone="America/New_York",
+            service_region=client_row.service_region,
+            status="completed",
+            urgency="low",
+            required_staff_count=1,
+        )
+        sh_future = Shift(
+            id=uuid4(),
+            agency_id=agency_a_id,
+            client_id=client_row.id,
+            external_ref="SH-CONT-FUT",
+            start_at=t0 + timedelta(days=16),
+            end_at=t0 + timedelta(days=16, hours=3),
+            timezone="America/New_York",
+            service_region=client_row.service_region,
+            status="assigned",
+            urgency="low",
+            required_staff_count=1,
+        )
+        session.add_all([sh_t1, sh_t2, sh_past1, sh_mid, sh_future])
+        session.flush()
+
+        session.add_all(
+            [
+                ShiftAssignment(
+                    id=uuid4(),
+                    agency_id=agency_a_id,
+                    shift_id=sh_past1.id,
+                    caregiver_id=cg.id,
+                    status="completed",
+                    assignment_start_at=sh_past1.start_at,
+                    assignment_end_at=sh_past1.end_at,
+                ),
+                ShiftAssignment(
+                    id=uuid4(),
+                    agency_id=agency_a_id,
+                    shift_id=sh_mid.id,
+                    caregiver_id=cg.id,
+                    status="completed",
+                    assignment_start_at=sh_mid.start_at,
+                    assignment_end_at=sh_mid.end_at,
+                ),
+                ShiftAssignment(
+                    id=uuid4(),
+                    agency_id=agency_a_id,
+                    shift_id=sh_future.id,
+                    caregiver_id=cg.id,
+                    status="confirmed",
+                    assignment_start_at=sh_future.start_at,
+                    assignment_end_at=sh_future.end_at,
+                ),
+                CaregiverAvailability(
+                    id=uuid4(),
+                    agency_id=agency_a_id,
+                    caregiver_id=cg.id,
+                    start_at=sh_t1.start_at - timedelta(hours=1),
+                    end_at=sh_t1.end_at + timedelta(hours=1),
+                    availability_status="available",
+                ),
+                CaregiverAvailability(
+                    id=uuid4(),
+                    agency_id=agency_a_id,
+                    caregiver_id=cg.id,
+                    start_at=sh_t2.start_at - timedelta(hours=1),
+                    end_at=sh_t2.end_at + timedelta(hours=1),
+                    availability_status="available",
+                ),
+            ]
+        )
+        session.commit()
+
+        batches = CandidateRetrievalEngine(session).retrieve_for_shifts(
+            agency_id=agency_a_id,
+            shift_ids=[sh_t1.id, sh_t2.id],
+            include_all_for_audit=False,
+        )
+        b_t1 = batches[sh_t1.id]
+        b_t2 = batches[sh_t2.id]
+        assert inactive_cg.id not in {c.caregiver_id for c in b_t1.retrieved_candidates}
+        assert b_t1.excluded_by_pre_filter.get("inactive_or_on_leave", 0) >= 1
+
+        cg_snap_t1 = next(c for c in b_t1.retrieved_candidates if c.caregiver_id == cg.id)
+        cg_snap_t2 = next(c for c in b_t2.retrieved_candidates if c.caregiver_id == cg.id)
+
+        # Prior visits for t1 counts ONLY sh_past1 (excluding mid & future); t2 counts past1 + mid
+        baseline_prior = cg_snap_t1.client_continuity_visits.get(client_row.id, 0)
+        assert cg_snap_t2.client_continuity_visits.get(client_row.id, 0) == baseline_prior + 1
+        assert all(
+            sp.service_region == client_row.service_region for sp in cg_snap_t1.existing_assignments
+        )

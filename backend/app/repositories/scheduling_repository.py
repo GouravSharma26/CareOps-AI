@@ -15,6 +15,19 @@ class SchedulingRepository:
     def __init__(self, session: Session) -> None:
         self._session = session
 
+    def lock_shifts_for_update(self, *, agency_id: UUID, shift_ids: list[UUID]) -> list[Shift]:
+        """Acquire deterministic `FOR UPDATE` row locks on shifts to serialize persistence."""
+        unique_ids = sorted(set(shift_ids), key=str)
+        if not unique_ids:
+            return []
+        stmt = (
+            select(Shift)
+            .where(Shift.agency_id == agency_id, Shift.id.in_(unique_ids))
+            .order_by(Shift.id.asc())
+            .with_for_update()
+        )
+        return list(self._session.scalars(stmt))
+
     def add_credential_requirement(
         self,
         *,
@@ -60,19 +73,22 @@ class SchedulingRepository:
         )
         return list(self._session.scalars(stmt))
 
-    def supersede_active_recommendations(self, *, agency_id: UUID, shift_id: UUID) -> None:
+    def supersede_active_recommendations(self, *, agency_id: UUID, shift_id: UUID) -> int:
         """Mark prior unreviewed recommendations for `shift_id` as superseded."""
         stmt = (
             update(SchedulingRecommendation)
             .where(
                 SchedulingRecommendation.agency_id == agency_id,
                 SchedulingRecommendation.shift_id == shift_id,
-                SchedulingRecommendation.status.in_(("proposed", "partial", "infeasible")),
+                SchedulingRecommendation.status.in_(
+                    ("proposed", "partial", "uncovered", "infeasible")
+                ),
             )
             .values(status="superseded")
         )
-        self._session.execute(stmt)
+        result = self._session.execute(stmt)
         self._session.flush()
+        return int(result.rowcount or 0)  # type: ignore[attr-defined]
 
     def create_recommendation(
         self,
@@ -81,8 +97,11 @@ class SchedulingRepository:
         shift_id: UUID,
         batch_run_id: UUID | None,
         solver_mode: str,
+        solver_termination_status: str,
+        coverage_outcome: str,
         status: str,
         shift_version_snapshot: int,
+        credential_policy_hash: str,
         required_slots: int,
         filled_slots: int,
         objective_value: int | None,
@@ -100,8 +119,11 @@ class SchedulingRepository:
             shift_id=shift_id,
             batch_run_id=batch_run_id,
             solver_mode=solver_mode,
+            solver_termination_status=solver_termination_status,
+            coverage_outcome=coverage_outcome,
             status=status,
             shift_version_snapshot=shift_version_snapshot,
+            credential_policy_hash=credential_policy_hash,
             required_slots=required_slots,
             filled_slots=filled_slots,
             objective_value=objective_value,

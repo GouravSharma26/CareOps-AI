@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
+from ortools.sat.python import cp_model
 from pydantic import SecretStr
 
 from app.domain.scheduling import (
@@ -11,14 +12,19 @@ from app.domain.scheduling import (
     CredentialRequirementSpec,
     DeterministicComplianceEngine,
     ExistingAssignmentSpan,
+    GreedyScheduler,
     SchedulingProblemInput,
     ShiftSchedulingContext,
     SkillRequirementSpec,
     SolverWeights,
+    compute_existing_minutes_by_week,
+    split_interval_by_agency_weeks,
 )
+from app.evaluation.multi_seed_suite import run_multi_seed_evaluation_suite
 from app.evaluation.scheduling_benchmark import (
     benchmark_synthetic_profile,
     build_contention_stress_problems,
+    evaluate_plan_metrics,
     run_paired_benchmark,
 )
 from app.infrastructure.config import Settings
@@ -579,3 +585,385 @@ def test_openapi_includes_milestone_3_routes() -> None:
         "/api/v1/scheduling/benchmark",
     }
     assert expected <= paths
+
+
+def test_p1_weekly_boundary_interval_splitting_dst_and_near_cap() -> None:
+    engine = DeterministicComplianceEngine()
+    tz_ny = "America/New_York"
+
+    # 1) Sunday-to-Monday crossing: 2026-12-20 22:00 EST -> 2026-12-21 02:00 EST
+    # (03:00 UTC Mon -> 07:00 UTC Mon; Mon 00:00 EST == 05:00 UTC Mon)
+    cross_start = datetime(2026, 12, 21, 3, 0, tzinfo=UTC)
+    cross_end = datetime(2026, 12, 21, 7, 0, tzinfo=UTC)
+    slices = split_interval_by_agency_weeks(
+        start_at=cross_start, end_at=cross_end, agency_timezone=tz_ny
+    )
+    assert len(slices) == 2
+    assert [s.minutes for s in slices] == [120, 120]
+
+    # 2) Shift crossing multiple weekly boundaries (170 hours -> spans 3 calendar weeks)
+    long_slices = split_interval_by_agency_weeks(
+        start_at=datetime(2026, 12, 21, 3, 0, tzinfo=UTC),
+        end_at=datetime(2026, 12, 28, 8, 0, tzinfo=UTC),
+        agency_timezone=tz_ny,
+    )
+    assert len(long_slices) == 3
+    span_delta = (
+        datetime(2026, 12, 28, 8, 0, tzinfo=UTC) - datetime(2026, 12, 21, 3, 0, tzinfo=UTC)
+    ).total_seconds()
+    assert sum(s.minutes for s in long_slices) == int(span_delta // 60)
+
+    # 3) Existing assignment crossing a week boundary + caregiver near cap in week 1
+    existing_cross = ExistingAssignmentSpan(
+        assignment_id=uuid4(),
+        shift_id=uuid4(),
+        client_id=None,
+        status="completed",
+        # 2026-12-13 23:00 EST (Dec 14 04:00 UTC) -> Dec 14 03:00 EST (Dec 14 08:00 UTC)
+        # Week A gets 60 min (Dec 13 23:00-24:00 EST), Week B gets 180 min
+        start_at=datetime(2026, 12, 14, 4, 0, tzinfo=UTC),
+        end_at=datetime(2026, 12, 14, 8, 0, tzinfo=UTC),
+        service_region="North",
+    )
+    ex_map = compute_existing_minutes_by_week(
+        spans=[(existing_cross.start_at, existing_cross.end_at, "completed")],
+        agency_timezone=tz_ny,
+    )
+    assert sorted(ex_map.values()) == [60, 180]
+
+    # Target shift: Sun Dec 20 22:00 EST -> Mon Dec 21 02:00 EST (120m Week B, 120m Week C)
+    # Earlier in Week B caregiver already has 2220 min + 180m from existing_cross = 2400 total;
+    # Wait: give them 2280 total in Week B so +120 passes (2400) while 2300 total fails (2420)!
+    shift_cross = _make_shift(
+        start_at=cross_start,
+        duration_hours=4,
+        agency_timezone=tz_ny,
+        agency_settings={"soft_overtime_threshold_minutes": 200},
+    )
+    prior_week_b = ExistingAssignmentSpan(
+        assignment_id=uuid4(),
+        shift_id=uuid4(),
+        client_id=shift_cross.client_id,
+        status="confirmed",
+        start_at=datetime(2026, 12, 18, 13, 0, tzinfo=UTC),
+        end_at=datetime(2026, 12, 18, 17, 0, tzinfo=UTC),
+        service_region="North",
+    )
+    # 180 (existing_cross in W_B) + 240 (prior_week_b) = 420 existing in W_B, 0 in W_C.
+    # With cap=540: W_B projected = 420+120 = 540 <= 540 (PASS!), W_C projected = 120 <= 540
+    cg_fit = _make_candidate(
+        shift=shift_cross,
+        max_weekly_minutes=540,
+        existing_assignments=[existing_cross, prior_week_b],
+    )
+    res_fit = engine.evaluate_candidate(shift=shift_cross, candidate=cg_fit)
+    assert res_fit.eligible is True
+    assert len(res_fit.weekly_slices) == 2
+    assert res_fit.projected_week_minutes == 540
+
+    # Drop cap to 530 => Week B projected 540 > 530 => FAIL
+    cg_over = _make_candidate(
+        shift=shift_cross,
+        max_weekly_minutes=530,
+        existing_assignments=[existing_cross, prior_week_b],
+    )
+    assert engine.evaluate_candidate(shift=shift_cross, candidate=cg_over).eligible is False
+
+    # 4) Opposite sides of week boundary (Sun 18-22 EST & Mon 06-10 EST) budget independently
+    s_sun = _make_shift(
+        agency_id=shift_cross.agency_id,
+        start_at=datetime(2026, 12, 20, 23, 0, tzinfo=UTC),
+        duration_hours=4,
+        agency_timezone=tz_ny,
+    )
+    s_mon = _make_shift(
+        agency_id=shift_cross.agency_id,
+        start_at=datetime(2026, 12, 21, 11, 0, tzinfo=UTC),
+        duration_hours=4,
+        agency_timezone=tz_ny,
+    )
+    shared_id = uuid4()
+    snap_sun = _make_candidate(
+        shift=s_sun,
+        caregiver_id=shared_id,
+        max_weekly_minutes=240,
+        availability_windows=[
+            {
+                "id": uuid4(),
+                "start_at": s_sun.start_at - timedelta(hours=1),
+                "end_at": s_mon.end_at + timedelta(hours=1),
+                "availability_status": "available",
+            }
+        ],
+    )
+    snap_mon = _make_candidate(
+        shift=s_mon,
+        caregiver_id=shared_id,
+        max_weekly_minutes=240,
+        availability_windows=snap_sun.availability_windows,
+    )
+    probs = [
+        SchedulingProblemInput(
+            shift=s_sun,
+            snapshots_by_caregiver={shared_id: snap_sun},
+            compliance=engine.evaluate_shift(shift=s_sun, candidates=[snap_sun]),
+        ),
+        SchedulingProblemInput(
+            shift=s_mon,
+            snapshots_by_caregiver={shared_id: snap_mon},
+            compliance=engine.evaluate_shift(shift=s_mon, candidates=[snap_mon]),
+        ),
+    ]
+    for solver in (CPSATScheduler(), GreedyScheduler()):
+        plan = solver.solve(probs)
+        assert plan.total_filled_slots == 2
+        metrics = evaluate_plan_metrics(plan=plan, problems=probs, retrieval_recall=1.0)
+        assert metrics.compliance_violations == 0
+
+    # 5) DST Spring-forward (2026-03-08 America/New_York: 01:00 EST -> 04:00 EDT = 120 real min)
+    spring_slices = split_interval_by_agency_weeks(
+        start_at=datetime(2026, 3, 8, 6, 0, tzinfo=UTC),  # 01:00 EST
+        end_at=datetime(2026, 3, 8, 8, 0, tzinfo=UTC),  # 04:00 EDT
+        agency_timezone=tz_ny,
+    )
+    assert len(spring_slices) == 1
+    assert spring_slices[0].minutes == 120
+
+    # 6) DST Fall-back (2026-11-01 America/New_York: 00:00 EDT -> 03:00 EST = 240 real min)
+    fall_slices = split_interval_by_agency_weeks(
+        start_at=datetime(2026, 11, 1, 4, 0, tzinfo=UTC),  # 00:00 EDT
+        end_at=datetime(2026, 11, 1, 8, 0, tzinfo=UTC),  # 03:00 EST
+        agency_timezone=tz_ny,
+    )
+    assert len(fall_slices) == 1
+    assert fall_slices[0].minutes == 240
+
+
+def test_p2_solver_termination_status_separation() -> None:
+    engine = DeterministicComplianceEngine()
+    s1 = _make_shift(required_staff_count=1)
+    c1 = _make_candidate(shift=s1, code="CG-T1")
+    prob_ok = SchedulingProblemInput(
+        shift=s1,
+        snapshots_by_caregiver={c1.caregiver_id: c1},
+        compliance=engine.evaluate_shift(shift=s1, candidates=[c1]),
+    )
+
+    # 1) OPTIMAL full coverage
+    opt_plan = CPSATScheduler().solve([prob_ok])
+    assert opt_plan.solver_termination_status == "OPTIMAL"
+    assert opt_plan.coverage_outcome == "full"
+    assert opt_plan.solver_status == "optimal"
+
+    # 2) Forced short timeout -> UNKNOWN does NOT claim infeasibility
+    unknown_plan = CPSATScheduler(solve_fn=lambda _m, _t: (int(cp_model.UNKNOWN), None)).solve(
+        [prob_ok]
+    )
+    assert unknown_plan.solver_termination_status == "UNKNOWN"
+    assert unknown_plan.coverage_outcome == "uncovered"
+    assert unknown_plan.solver_status == "unknown"
+    out_unknown = unknown_plan.shift_outcomes[s1.shift_id]
+    assert out_unknown.status == "uncovered"
+    assert "not proven" in (out_unknown.uncovered_explanation or "").lower()
+
+    # Verify real tiny CP-SAT timeout completes cleanly with valid termination enum
+    tiny_timeout_plan = CPSATScheduler(weights=SolverWeights(max_time_seconds=1e-9)).solve(
+        [prob_ok]
+    )
+    assert tiny_timeout_plan.solver_termination_status in ("OPTIMAL", "FEASIBLE", "UNKNOWN")
+
+    # 3) Proven FEASIBLE incumbent with partial coverage retains FEASIBLE termination status
+    s2 = _make_shift(agency_id=s1.agency_id, start_at=s1.start_at + timedelta(hours=6))
+    c_bad = _make_candidate(shift=s2, code="CG-BAD", status="inactive")
+    prob_empty = SchedulingProblemInput(
+        shift=s2,
+        snapshots_by_caregiver={c_bad.caregiver_id: c_bad},
+        compliance=engine.evaluate_shift(shift=s2, candidates=[c_bad]),
+    )
+
+    def _feasible_incumbent_hook(model: cp_model.CpModel, max_t: float):  # type: ignore[no-untyped-def]
+        solver = cp_model.CpSolver()
+        solver.parameters.max_time_in_seconds = max_t
+        solver.solve(model)
+        return int(cp_model.FEASIBLE), solver
+
+    feasible_partial = CPSATScheduler(solve_fn=_feasible_incumbent_hook).solve(
+        [prob_ok, prob_empty]
+    )
+    assert feasible_partial.solver_termination_status == "FEASIBLE"
+    assert feasible_partial.coverage_outcome == "partial"
+    assert feasible_partial.total_filled_slots == 1
+
+    # 4) Proven INFEASIBLE termination
+    inf_plan = CPSATScheduler(solve_fn=lambda _m, _t: (int(cp_model.INFEASIBLE), None)).solve(
+        [prob_ok]
+    )
+    assert inf_plan.solver_termination_status == "INFEASIBLE"
+    assert inf_plan.coverage_outcome == "uncovered"
+    assert inf_plan.solver_status == "infeasible"
+
+    # 5) MODEL_INVALID handling (invalid bounds/raw status) -> never claims infeasible
+    invalid_plan = CPSATScheduler(weights=SolverWeights(max_time_seconds=0.0)).solve([prob_ok])
+    assert invalid_plan.solver_termination_status == "MODEL_INVALID"
+    assert invalid_plan.coverage_outcome == "uncovered"
+    assert invalid_plan.solver_status == "model_invalid"
+
+
+def test_p3_sequential_travel_feasibility_and_directional_rules() -> None:
+    engine = DeterministicComplianceEngine()
+    dir_settings = {
+        "region_distances": {
+            "North->South": {"distance_km": 22, "travel_minutes": 60},
+            "South->North": {"distance_km": 22, "travel_minutes": 15},
+        },
+        "directional_travel_only": True,
+    }
+    base_start = datetime(2026, 12, 16, 14, 0, tzinfo=UTC)
+
+    # 1) Back-to-back insufficient vs sufficient transfer from existing prior assignment
+    shift_south = _make_shift(
+        start_at=base_start,
+        duration_hours=3,
+        service_region="South",
+        agency_settings=dir_settings,
+    )
+    prior_north_tight = ExistingAssignmentSpan(
+        assignment_id=uuid4(),
+        shift_id=uuid4(),
+        client_id=uuid4(),
+        status="confirmed",
+        start_at=base_start - timedelta(hours=3, minutes=30),
+        end_at=base_start - timedelta(minutes=30),  # 30 min gap < 60 min North->South!
+        service_region="North",
+    )
+    cg_tight = _make_candidate(
+        shift=shift_south, home_region="South", existing_assignments=[prior_north_tight]
+    )
+    res_tight = engine.evaluate_candidate(shift=shift_south, candidate=cg_tight)
+    assert res_tight.eligible is False
+    assert {r.rule_code: r.outcome for r in res_tight.rule_checks}[
+        "SEQUENTIAL_TRAVEL_FEASIBILITY"
+    ] == "fail"
+
+    # Opposite direction (South prior -> North target) only needs 15 min => 30 min gap PASSES!
+    shift_north = _make_shift(
+        start_at=base_start,
+        duration_hours=3,
+        service_region="North",
+        agency_settings=dir_settings,
+    )
+    prior_south = ExistingAssignmentSpan(
+        assignment_id=uuid4(),
+        shift_id=uuid4(),
+        client_id=uuid4(),
+        status="completed",
+        start_at=base_start - timedelta(hours=3, minutes=30),
+        end_at=base_start - timedelta(minutes=30),
+        service_region="South",
+    )
+    cg_ok_dir = _make_candidate(
+        shift=shift_north, home_region="North", existing_assignments=[prior_south]
+    )
+    assert engine.evaluate_candidate(shift=shift_north, candidate=cg_ok_dir).eligible is True
+
+    # 2) Target shift -> existing future assignment (10 min gap < 15 min South->North) fails
+    future_north_tight = ExistingAssignmentSpan(
+        assignment_id=uuid4(),
+        shift_id=uuid4(),
+        client_id=uuid4(),
+        status="confirmed",
+        start_at=shift_south.end_at + timedelta(minutes=10),
+        end_at=shift_south.end_at + timedelta(hours=3),
+        service_region="North",
+    )
+    cg_future_fail = _make_candidate(
+        shift=shift_south, home_region="South", existing_assignments=[future_north_tight]
+    )
+    assert engine.evaluate_candidate(shift=shift_south, candidate=cg_future_fail).eligible is False
+
+    # 3) Unknown regional transfer between existing assignment and target -> fail-closed unknown
+    prior_unknown = ExistingAssignmentSpan(
+        assignment_id=uuid4(),
+        shift_id=uuid4(),
+        client_id=uuid4(),
+        status="confirmed",
+        start_at=base_start - timedelta(hours=4),
+        end_at=base_start - timedelta(hours=1),
+        service_region="UnmappedIsland",
+    )
+    cg_unknown = _make_candidate(
+        shift=shift_north, home_region="North", existing_assignments=[prior_unknown]
+    )
+    res_unknown = engine.evaluate_candidate(shift=shift_north, candidate=cg_unknown)
+    assert res_unknown.eligible is False
+    assert {r.rule_code: r.outcome for r in res_unknown.rule_checks}[
+        "SEQUENTIAL_TRAVEL_FEASIBILITY"
+    ] == "unknown"
+
+    # 4) Two batch shifts in different regions (North then East, 10 min gap < 24 min travel):
+    # Shared caregiver may take ONLY ONE shift in BOTH CP-SAT and Greedy!
+    s_b1 = _make_shift(start_at=base_start, duration_hours=3, service_region="North")
+    s_b2 = _make_shift(
+        agency_id=s_b1.agency_id,
+        start_at=s_b1.end_at + timedelta(minutes=10),
+        duration_hours=3,
+        service_region="East",
+    )
+    shared_id = uuid4()
+    avail_all = [
+        {
+            "id": uuid4(),
+            "start_at": s_b1.start_at - timedelta(hours=1),
+            "end_at": s_b2.end_at + timedelta(hours=1),
+            "availability_status": "available",
+        }
+    ]
+    c_b1 = _make_candidate(
+        shift=s_b1, caregiver_id=shared_id, home_region="North", availability_windows=avail_all
+    )
+    c_b2 = _make_candidate(
+        shift=s_b2, caregiver_id=shared_id, home_region="North", availability_windows=avail_all
+    )
+    batch_probs = [
+        SchedulingProblemInput(
+            shift=s_b1,
+            snapshots_by_caregiver={shared_id: c_b1},
+            compliance=engine.evaluate_shift(shift=s_b1, candidates=[c_b1]),
+        ),
+        SchedulingProblemInput(
+            shift=s_b2,
+            snapshots_by_caregiver={shared_id: c_b2},
+            compliance=engine.evaluate_shift(shift=s_b2, candidates=[c_b2]),
+        ),
+    ]
+    for solver in (CPSATScheduler(), GreedyScheduler()):
+        plan = solver.solve(batch_probs)
+        assert plan.total_filled_slots == 1
+        metrics = evaluate_plan_metrics(plan=plan, problems=batch_probs, retrieval_recall=1.0)
+        assert metrics.compliance_violations == 0
+
+
+def test_p2_empty_eligible_recall_null_and_50_seed_evaluation_suite() -> None:
+    engine = DeterministicComplianceEngine()
+    s_empty = _make_shift()
+    c_inactive = _make_candidate(shift=s_empty, status="inactive")
+    prob = SchedulingProblemInput(
+        shift=s_empty,
+        snapshots_by_caregiver={c_inactive.caregiver_id: c_inactive},
+        compliance=engine.evaluate_shift(shift=s_empty, candidates=[c_inactive]),
+    )
+    plan = CPSATScheduler().solve([prob])
+    metrics_null_recall = evaluate_plan_metrics(plan=plan, problems=[prob], retrieval_recall=None)
+    assert metrics_null_recall.retrieval_recall is None
+
+    # 50-seed multi-scenario reproducible suite
+    suite_a = run_multi_seed_evaluation_suite(num_seeds=50, base_seed=1)
+    suite_b = run_multi_seed_evaluation_suite(num_seeds=50, base_seed=1)
+    assert suite_a.report_checksum == suite_b.report_checksum
+    assert suite_a.num_seeds == 50
+    assert len(suite_a.by_scenario) == 8
+    assert suite_a.overall_greedy.total_compliance_violations == 0
+    assert suite_a.overall_cpsat.total_compliance_violations == 0
+    assert suite_a.cpsat_win_count > suite_a.greedy_win_count
+    assert suite_a.overall_cpsat.mean_total_objective < suite_a.overall_greedy.mean_total_objective
+    assert suite_a.overall_cpsat.mean_fill_rate >= suite_a.overall_greedy.mean_fill_rate

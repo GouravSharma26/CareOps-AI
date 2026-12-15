@@ -126,4 +126,15 @@ Record significant decisions here. Each ADR should include: context, options, de
 **Status:** Accepted (Milestone 3)
 **Date:** 2026-12-14
 
+## ADR-016 — Milestone 3.1 Scheduling Hardening (Split-Week DST Math, Sequential Travel, Termination Separation, SQL Retrieval, & Atomic Proposals)
+**Context:** Independent code review of Milestone 3 identified 6 correctness and concurrency hardening requirements: shifts crossing agency-local Monday 00:00 boundaries, sequential inter-shift travel transfer feasibility, separation of OR-Tools termination statuses (`OPTIMAL`/`FEASIBLE`/`INFEASIBLE`/`UNKNOWN`/`MODEL_INVALID`) from coverage outcomes, database-enforced single active recommendation per shift with version/credential-policy freshness checks, SQL coarse retrieval with pre-shift historical continuity and nullable empty-set recall, and a 50+ seed evaluation suite.
+**Options:**
+1. Patch boundary logic independently inside compliance and solver loops without schema changes.
+2. Introduce reusable `split_interval_by_agency_weeks` (UTC elapsed seconds across local Monday 00:00 boundaries), shared `evaluate_sequential_transfer` / `are_batch_shifts_sequentially_compatible` (rule #9 `SEQUENTIAL_TRAVEL_FEASIBILITY`), explicit `solver_termination_status` vs `coverage_outcome`, PostgreSQL SQL coarse filtering & pre-shift continuity (`<= target_shift.start_at`), nullable recall, and forward migration `0006_harden_scheduling_recommendations` (`uq_sched_rec_one_active_per_shift`, `credential_policy_hash`, `FOR UPDATE` row serialization).
+**Decision:** Implement Option 2 while keeping `0001`–`0005` and Neon untouched.
+**Rationale:** Eliminates compliance/solver/benchmark divergence on multi-week & DST shifts, guarantees impossible sequential transfers cannot pass, prevents `UNKNOWN`/`MODEL_INVALID` timeouts from reporting false infeasibility, and enforces strict single-active-proposal invariants at the PostgreSQL layer under concurrent requests and batch rollbacks.
+**Consequences:** Inter-region transit relies explicitly on the synthetic matrix/overrides (`agency_settings["region_distances"]`) rather than live external routing APIs; clients reading recommendation metadata receive explicit `solver_termination_status`, `coverage_outcome`, and `credential_policy_hash` fields.
+**Status:** Accepted (Milestone 3.1)
+**Date:** 2026-12-15
+
 Add future ADRs; do not silently change these decisions.

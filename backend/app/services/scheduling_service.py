@@ -1,11 +1,13 @@
 """Explainable Scheduling Recommendation Service (proposes only; never auto-assigns)."""
 
+from collections.abc import Callable
 from dataclasses import asdict
 from datetime import UTC, datetime
 from time import perf_counter
 from typing import Any
 from uuid import UUID, uuid4
 
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -19,10 +21,17 @@ from app.domain.scheduling import (
     SchedulingProblemInput,
     ShiftComplianceSummary,
     ShiftOptimizationOutcome,
+    ShiftSchedulingContext,
     SolverMode,
     SolverWeights,
 )
+from app.domain.scheduling.types import (
+    compute_credential_policy_hash,
+    resolve_shift_credential_specs,
+)
+from app.models.agency import Agency
 from app.models.scheduling import SchedulingRecommendation, ShiftCredentialRequirement
+from app.models.shift import Shift, ShiftAssignment
 from app.repositories.scheduling_repository import SchedulingRepository
 from app.repositories.shift_repository import ShiftRepository
 from app.schemas.scheduling import (
@@ -37,9 +46,11 @@ from app.schemas.scheduling import (
 )
 from app.services.errors import ConflictError, NotFoundError
 
+BeforePersistHook = Callable[[list[UUID]], None]
+
 
 class SchedulingService:
-    """Orchestrates retrieval, compliance, optimization, and proposal snapshots."""
+    """Orchestrates retrieval, compliance, optimization, and atomic proposal snapshots."""
 
     def __init__(self, session: Session, *, weights: SolverWeights | None = None) -> None:
         self._session = session
@@ -57,9 +68,9 @@ class SchedulingService:
         credential_type: str,
         is_mandatory: bool = True,
     ) -> ShiftCredentialRequirement:
-        """Attach an explicit credential requirement to an agency-scoped shift."""
-        shift = self._shifts.get_by_id(agency_id=agency_id, shift_id=shift_id)
-        if shift is None:
+        """Attach an explicit credential policy and invalidate outdated active proposals."""
+        locked = self._repo.lock_shifts_for_update(agency_id=agency_id, shift_ids=[shift_id])
+        if not locked:
             raise NotFoundError("Shift not found")
         row = self._repo.add_credential_requirement(
             agency_id=agency_id,
@@ -67,6 +78,8 @@ class SchedulingService:
             credential_type=credential_type,
             is_mandatory=is_mandatory,
         )
+        # Credential policy changed: immediately supersede prior active recommendations for shift
+        self._repo.supersede_active_recommendations(agency_id=agency_id, shift_id=shift_id)
         try:
             self._session.commit()
         except IntegrityError as exc:
@@ -129,6 +142,7 @@ class SchedulingService:
         actor_id: str,
         solver_mode: SolverMode = "ortools_cpsat",
         persist: bool = True,
+        before_persist_hook: BeforePersistHook | None = None,
     ) -> SchedulingRecommendationRead:
         """Generate an explainable recommendation snapshot without creating ShiftAssignment rows."""
         t0 = perf_counter()
@@ -157,18 +171,50 @@ class SchedulingService:
         plan = _run_solver(solver_mode=solver_mode, problems=[problem], weights=self._weights)
         outcome = plan.shift_outcomes[shift.shift_id]
         total_runtime_ms = (perf_counter() - t0) * 1000.0
+        policy_hash = compute_credential_policy_hash(shift.credential_requirements)
 
-        return self._build_or_persist_recommendation(
-            agency_id=agency_id,
-            shift=shift,
-            summary=summary,
-            outcome=outcome,
-            plan=plan,
-            batch_run_id=None,
-            runtime_ms=total_runtime_ms,
-            actor_id=actor_id,
-            persist=persist,
-        )
+        if not persist:
+            return self._build_transient_recommendation(
+                agency_id=agency_id,
+                shift=shift,
+                summary=summary,
+                outcome=outcome,
+                plan=plan,
+                batch_run_id=None,
+                policy_hash=policy_hash,
+                runtime_ms=total_runtime_ms,
+                actor_id=actor_id,
+            )
+
+        if before_persist_hook is not None:
+            before_persist_hook([shift.shift_id])
+
+        # Close read snapshot so locked freshness verification observes committed concurrent writes.
+        self._session.rollback()
+        try:
+            self._verify_shifts_fresh_under_lock(
+                agency_id=agency_id,
+                shifts=[shift],
+                expected_policy_hashes={shift.shift_id: policy_hash},
+            )
+            row = self._persist_single_recommendation(
+                agency_id=agency_id,
+                shift=shift,
+                summary=summary,
+                outcome=outcome,
+                plan=plan,
+                batch_run_id=None,
+                policy_hash=policy_hash,
+                runtime_ms=total_runtime_ms,
+                actor_id=actor_id,
+            )
+            self._session.commit()
+            self._session.refresh(row)
+        except Exception:
+            self._session.rollback()
+            raise
+
+        return SchedulingRecommendationRead.model_validate(row)
 
     def optimize_batch(
         self,
@@ -178,8 +224,9 @@ class SchedulingService:
         shift_ids: list[UUID] | None = None,
         solver_mode: SolverMode = "ortools_cpsat",
         persist: bool = True,
+        before_persist_hook: BeforePersistHook | None = None,
     ) -> BatchOptimizeResponse:
-        """Jointly optimize uncovered agency shifts sharing caregivers and hour budgets."""
+        """Jointly optimize uncovered agency shifts sharing caregivers, travel, and weekly hours."""
         target_ids = (
             list(dict.fromkeys(shift_ids))
             if shift_ids is not None
@@ -190,7 +237,9 @@ class SchedulingService:
             empty_plan = _run_solver(solver_mode=solver_mode, problems=[], weights=self._weights)
             return BatchOptimizeResponse(
                 batch_run_id=batch_run_id,
-                solver_mode=solver_mode,
+                solver_mode=empty_plan.solver_mode,
+                solver_termination_status=empty_plan.solver_termination_status,
+                coverage_outcome=empty_plan.coverage_outcome,
                 solver_status=empty_plan.solver_status,
                 runtime_ms=empty_plan.runtime_ms,
                 total_required_slots=0,
@@ -208,6 +257,7 @@ class SchedulingService:
         )
         problems: list[SchedulingProblemInput] = []
         summaries: dict[UUID, ShiftComplianceSummary] = {}
+        policy_hashes: dict[UUID, str] = {}
 
         for sid in target_ids:
             batch = retrieved_map[sid]
@@ -223,6 +273,7 @@ class SchedulingService:
                 candidates=batch.retrieved_candidates,
             )
             summaries[sid] = summary
+            policy_hashes[sid] = compute_credential_policy_hash(batch.shift.credential_requirements)
             problems.append(
                 SchedulingProblemInput(
                     shift=batch.shift,
@@ -233,28 +284,46 @@ class SchedulingService:
 
         plan = _run_solver(solver_mode=solver_mode, problems=problems, weights=self._weights)
 
+        persisted_rows: dict[UUID, SchedulingRecommendation] = {}
+        if persist and problems:
+            if before_persist_hook is not None:
+                before_persist_hook([p.shift.shift_id for p in problems])
+
+            self._session.rollback()
+            try:
+                self._verify_shifts_fresh_under_lock(
+                    agency_id=agency_id,
+                    shifts=[p.shift for p in problems],
+                    expected_policy_hashes=policy_hashes,
+                )
+                for prob in problems:
+                    sid = prob.shift.shift_id
+                    persisted_rows[sid] = self._persist_single_recommendation(
+                        agency_id=agency_id,
+                        shift=prob.shift,
+                        summary=summaries[sid],
+                        outcome=plan.shift_outcomes[sid],
+                        plan=plan,
+                        batch_run_id=batch_run_id,
+                        policy_hash=policy_hashes[sid],
+                        runtime_ms=plan.runtime_ms,
+                        actor_id=actor_id,
+                    )
+                self._session.commit()
+                for row in persisted_rows.values():
+                    self._session.refresh(row)
+            except Exception:
+                self._session.rollback()
+                raise
+
         shift_reads: list[BatchShiftOutcomeRead] = []
         for prob in problems:
             sid = prob.shift.shift_id
             outcome = plan.shift_outcomes[sid]
-            persisted_id: UUID | None = None
-            if persist:
-                rec = self._build_or_persist_recommendation(
-                    agency_id=agency_id,
-                    shift=prob.shift,
-                    summary=summaries[sid],
-                    outcome=outcome,
-                    plan=plan,
-                    batch_run_id=batch_run_id,
-                    runtime_ms=plan.runtime_ms,
-                    actor_id=actor_id,
-                    persist=True,
-                    commit=False,
-                )
-                persisted_id = rec.id
+            persisted_row = persisted_rows.get(sid)
             shift_reads.append(
                 BatchShiftOutcomeRead(
-                    recommendation_id=persisted_id,
+                    recommendation_id=persisted_row.id if persisted_row is not None else None,
                     shift_id=outcome.shift_id,
                     external_ref=outcome.external_ref,
                     urgency=outcome.urgency,
@@ -276,12 +345,11 @@ class SchedulingService:
                 )
             )
 
-        if persist and problems:
-            self._session.commit()
-
         return BatchOptimizeResponse(
             batch_run_id=batch_run_id,
             solver_mode=plan.solver_mode,
+            solver_termination_status=plan.solver_termination_status,
+            coverage_outcome=plan.coverage_outcome,
             solver_status=plan.solver_status,
             runtime_ms=plan.runtime_ms,
             total_required_slots=plan.total_required_slots,
@@ -306,20 +374,74 @@ class SchedulingService:
             agency_id=agency_id, shift_id=shift_id, limit=limit, offset=offset
         )
 
-    def _build_or_persist_recommendation(
+    def _verify_shifts_fresh_under_lock(
         self,
         *,
         agency_id: UUID,
-        shift: Any,
+        shifts: list[ShiftSchedulingContext],
+        expected_policy_hashes: dict[UUID, str],
+    ) -> None:
+        """Lock shifts in deterministic UUID order and reject stale shift versions/policies."""
+        shift_ids = [s.shift_id for s in shifts]
+        locked_rows = self._repo.lock_shifts_for_update(agency_id=agency_id, shift_ids=shift_ids)
+        locked_by_id: dict[UUID, Shift] = {row.id: row for row in locked_rows}
+
+        agency = self._session.get(Agency, agency_id)
+        if agency is None:
+            raise NotFoundError("Agency not found")
+
+        for shift in shifts:
+            live_shift = locked_by_id.get(shift.shift_id)
+            if live_shift is None:
+                raise NotFoundError(f"Shift {shift.shift_id} not found")
+            if live_shift.status in ("archived", "cancelled", "completed"):
+                raise ConflictError(
+                    f"Shift {shift.external_ref} transitioned to '{live_shift.status}' concurrently"
+                )
+            if live_shift.version != shift.shift_version:
+                raise ConflictError(
+                    f"Shift {shift.external_ref} was modified concurrently "
+                    f"(expected version {shift.shift_version}, live {live_shift.version})"
+                )
+
+            live_confirmed = int(
+                self._session.scalar(
+                    select(func.count())
+                    .select_from(ShiftAssignment)
+                    .where(
+                        ShiftAssignment.agency_id == agency_id,
+                        ShiftAssignment.shift_id == shift.shift_id,
+                        ShiftAssignment.status == "confirmed",
+                    )
+                )
+                or 0
+            )
+            if live_confirmed != shift.confirmed_staff_count:
+                raise ConflictError(
+                    f"Confirmed assignments on shift {shift.external_ref} changed concurrently"
+                )
+
+            live_creds = self._repo.list_credential_requirements(
+                agency_id=agency_id, shift_id=shift.shift_id
+            )
+            live_specs = resolve_shift_credential_specs(
+                agency_settings=agency.settings_json,
+                explicit_requirements=[(cr.credential_type, cr.is_mandatory) for cr in live_creds],
+            )
+            live_hash = compute_credential_policy_hash(live_specs)
+            if live_hash != expected_policy_hashes[shift.shift_id]:
+                raise ConflictError(
+                    f"Credential policy on shift {shift.external_ref} changed concurrently; "
+                    "re-run recommendation generation"
+                )
+
+    def _build_payloads(
+        self,
+        *,
         summary: ShiftComplianceSummary,
         outcome: ShiftOptimizationOutcome,
         plan: OptimizationPlan,
-        batch_run_id: UUID | None,
-        runtime_ms: float,
-        actor_id: str,
-        persist: bool,
-        commit: bool = True,
-    ) -> SchedulingRecommendationRead:
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str | None, str]:
         evidence_by_cg = {
             str(cand.caregiver_id): [
                 {
@@ -358,40 +480,54 @@ class SchedulingService:
         }
         objective_json = asdict(plan.objective_breakdown)
         explanation_summary = _compose_explanation_summary(outcome=outcome, plan=plan)
-        infeasibility_reason = (
-            outcome.uncovered_explanation if outcome.status in ("infeasible", "partial") else None
+
+        # Never report UNKNOWN or MODEL_INVALID solver outcomes as proven infeasibility.
+        if plan.solver_termination_status in ("UNKNOWN", "MODEL_INVALID"):
+            infeasibility_reason = None
+        elif outcome.status in ("infeasible", "partial"):
+            infeasibility_reason = outcome.uncovered_explanation
+        else:
+            infeasibility_reason = None
+
+        return (
+            recommendations_json,
+            compliance_summary_json,
+            objective_json,
+            infeasibility_reason,
+            explanation_summary,
         )
 
-        if not persist:
-            return SchedulingRecommendationRead(
-                id=None,
-                agency_id=agency_id,
-                shift_id=shift.shift_id,
-                batch_run_id=batch_run_id,
-                solver_mode=plan.solver_mode,
-                status=outcome.status,
-                shift_version_snapshot=shift.shift_version,
-                required_slots=outcome.required_slots,
-                filled_slots=outcome.filled_slots,
-                objective_value=plan.objective_breakdown.total_objective,
-                objective_breakdown_json=objective_json,
-                compliance_summary_json=compliance_summary_json,
-                recommendations_json=recommendations_json,
-                infeasibility_reason=infeasibility_reason,
-                explanation_summary=explanation_summary,
-                runtime_ms=runtime_ms,
-                created_by_actor=actor_id,
-                created_at=datetime.now(UTC),
-            )
-
-        self._repo.supersede_active_recommendations(agency_id=agency_id, shift_id=shift.shift_id)
-        row = self._repo.create_recommendation(
+    def _build_transient_recommendation(
+        self,
+        *,
+        agency_id: UUID,
+        shift: ShiftSchedulingContext,
+        summary: ShiftComplianceSummary,
+        outcome: ShiftOptimizationOutcome,
+        plan: OptimizationPlan,
+        batch_run_id: UUID | None,
+        policy_hash: str,
+        runtime_ms: float,
+        actor_id: str,
+    ) -> SchedulingRecommendationRead:
+        (
+            recommendations_json,
+            compliance_summary_json,
+            objective_json,
+            infeasibility_reason,
+            explanation_summary,
+        ) = self._build_payloads(summary=summary, outcome=outcome, plan=plan)
+        return SchedulingRecommendationRead(
+            id=None,
             agency_id=agency_id,
             shift_id=shift.shift_id,
             batch_run_id=batch_run_id,
             solver_mode=plan.solver_mode,
+            solver_termination_status=plan.solver_termination_status,
+            coverage_outcome=plan.coverage_outcome,
             status=outcome.status,
             shift_version_snapshot=shift.shift_version,
+            credential_policy_hash=policy_hash,
             required_slots=outcome.required_slots,
             filled_slots=outcome.filled_slots,
             objective_value=plan.objective_breakdown.total_objective,
@@ -402,11 +538,57 @@ class SchedulingService:
             explanation_summary=explanation_summary,
             runtime_ms=runtime_ms,
             created_by_actor=actor_id,
+            created_at=datetime.now(UTC),
         )
-        if commit:
-            self._session.commit()
-            self._session.refresh(row)
-        return SchedulingRecommendationRead.model_validate(row)
+
+    def _persist_single_recommendation(
+        self,
+        *,
+        agency_id: UUID,
+        shift: ShiftSchedulingContext,
+        summary: ShiftComplianceSummary,
+        outcome: ShiftOptimizationOutcome,
+        plan: OptimizationPlan,
+        batch_run_id: UUID | None,
+        policy_hash: str,
+        runtime_ms: float,
+        actor_id: str,
+    ) -> SchedulingRecommendation:
+        (
+            recommendations_json,
+            compliance_summary_json,
+            objective_json,
+            infeasibility_reason,
+            explanation_summary,
+        ) = self._build_payloads(summary=summary, outcome=outcome, plan=plan)
+
+        self._repo.supersede_active_recommendations(agency_id=agency_id, shift_id=shift.shift_id)
+        try:
+            return self._repo.create_recommendation(
+                agency_id=agency_id,
+                shift_id=shift.shift_id,
+                batch_run_id=batch_run_id,
+                solver_mode=plan.solver_mode,
+                solver_termination_status=plan.solver_termination_status,
+                coverage_outcome=plan.coverage_outcome,
+                status=outcome.status,
+                shift_version_snapshot=shift.shift_version,
+                credential_policy_hash=policy_hash,
+                required_slots=outcome.required_slots,
+                filled_slots=outcome.filled_slots,
+                objective_value=plan.objective_breakdown.total_objective,
+                objective_breakdown_json=objective_json,
+                compliance_summary_json=compliance_summary_json,
+                recommendations_json=recommendations_json,
+                infeasibility_reason=infeasibility_reason,
+                explanation_summary=explanation_summary,
+                runtime_ms=runtime_ms,
+                created_by_actor=actor_id,
+            )
+        except IntegrityError as exc:
+            raise ConflictError(
+                f"Concurrent active recommendation conflict for shift {shift.external_ref}"
+            ) from exc
 
 
 def _run_solver(
@@ -448,6 +630,7 @@ def _candidate_to_schema(cand: CandidateComplianceResult) -> CandidateCompliance
         preference_score=cand.preference_score,
         continuity_visits=cand.continuity_visits,
         skill_bonus=cand.skill_bonus,
+        weekly_slices=cand.weekly_slices,
     )
 
 
@@ -462,17 +645,28 @@ def _compose_explanation_summary(
     outcome: ShiftOptimizationOutcome,
     plan: OptimizationPlan,
 ) -> str:
+    if plan.solver_termination_status in ("UNKNOWN", "MODEL_INVALID"):
+        return outcome.uncovered_explanation or (
+            f"[{plan.solver_mode}] Solver ended with {plan.solver_termination_status} for "
+            f"{outcome.external_ref}; allocation undetermined."
+        )
     if outcome.status == "infeasible":
         return outcome.uncovered_explanation or (
             f"Shift {outcome.external_ref} infeasible under hard compliance constraints."
+        )
+    if outcome.filled_slots == 0:
+        return outcome.uncovered_explanation or (
+            f"[{plan.solver_mode}] Shift {outcome.external_ref} left uncovered under joint "
+            "capacity/travel constraints."
         )
     selected_names = ", ".join(
         f"{item.synthetic_code} ({item.travel_km} km, {item.continuity_visits} prior visits)"
         for item in outcome.selected_allocations
     )
     prefix = (
-        f"[{plan.solver_mode}] Proposed {outcome.filled_slots}/{outcome.required_slots} "
-        f"caregiver(s) for {outcome.external_ref} pending coordinator approval: {selected_names}."
+        f"[{plan.solver_mode} / {plan.solver_termination_status}] Proposed "
+        f"{outcome.filled_slots}/{outcome.required_slots} caregiver(s) for "
+        f"{outcome.external_ref} pending coordinator approval: {selected_names}."
     )
     if outcome.uncovered_explanation:
         return f"{prefix} {outcome.uncovered_explanation}"

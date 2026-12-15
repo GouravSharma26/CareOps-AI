@@ -9,6 +9,10 @@ from pydantic import BaseModel, Field
 from app.schemas.common import ORMBaseModel
 
 SolverModeSchema = Literal["ortools_cpsat", "greedy_baseline"]
+SolverTerminationStatusSchema = Literal[
+    "OPTIMAL", "FEASIBLE", "INFEASIBLE", "UNKNOWN", "MODEL_INVALID"
+]
+CoverageOutcomeSchema = Literal["full", "partial", "uncovered"]
 
 
 class RuleCheckRead(BaseModel):
@@ -41,6 +45,7 @@ class CandidateComplianceRead(BaseModel):
     preference_score: int
     continuity_visits: int
     skill_bonus: int
+    weekly_slices: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ShiftCandidatesResponse(BaseModel):
@@ -129,8 +134,11 @@ class SchedulingRecommendationRead(ORMBaseModel):
     shift_id: UUID
     batch_run_id: UUID | None = None
     solver_mode: str
+    solver_termination_status: SolverTerminationStatusSchema = "OPTIMAL"
+    coverage_outcome: CoverageOutcomeSchema = "uncovered"
     status: str
     shift_version_snapshot: int
+    credential_policy_hash: str = ""
     required_slots: int
     filled_slots: int
     objective_value: int | None
@@ -175,6 +183,8 @@ class BatchOptimizeResponse(BaseModel):
 
     batch_run_id: UUID
     solver_mode: str
+    solver_termination_status: SolverTerminationStatusSchema
+    coverage_outcome: CoverageOutcomeSchema
     solver_status: str
     runtime_ms: float
     total_required_slots: int
@@ -187,6 +197,8 @@ class StrategyBenchmarkMetricsRead(BaseModel):
     """Evaluation metrics recorded for one scheduling strategy."""
 
     solver_mode: str
+    solver_termination_status: SolverTerminationStatusSchema = "OPTIMAL"
+    coverage_outcome: CoverageOutcomeSchema = "uncovered"
     total_shifts: int
     total_required_slots: int
     filled_slots: int
@@ -200,7 +212,7 @@ class StrategyBenchmarkMetricsRead(BaseModel):
     workload_utilization_stddev_bp: float
     total_continuity_visits: int
     preferred_window_matches: int
-    retrieval_recall: float
+    retrieval_recall: float | None = None
     solver_runtime_ms: float
     objective_breakdown: ObjectiveBreakdownRead
 

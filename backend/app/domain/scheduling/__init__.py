@@ -1,4 +1,4 @@
-"""Scheduling Intelligence domain engines (retrieval, travel, compliance, optimization)."""
+"""Scheduling Intelligence domain engines (retrieval, travel, week math, compliance, CP-SAT)."""
 
 from app.domain.scheduling.compliance import DeterministicComplianceEngine
 from app.domain.scheduling.greedy import GreedyScheduler
@@ -10,20 +10,26 @@ from app.domain.scheduling.optimizer import (
     SchedulingProblemInput,
     ShiftCandidateAllocation,
     ShiftOptimizationOutcome,
+    SolverHook,
     SolverWeights,
     compute_candidate_marginal_cost,
 )
-from app.domain.scheduling.retrieval import CandidateRetrievalEngine, compute_agency_week_bounds
+from app.domain.scheduling.retrieval import CandidateRetrievalEngine
 from app.domain.scheduling.travel import (
     DEFAULT_MAX_TRAVEL_KM,
+    TransferCheckResult,
     TravelEstimate,
+    are_batch_shifts_sequentially_compatible,
     estimate_region_travel,
+    evaluate_sequential_transfer,
     resolve_max_travel_km,
+    resolve_transfer_buffer_minutes,
 )
 from app.domain.scheduling.types import (
     DEFAULT_BASELINE_CREDENTIALS,
     CandidateComplianceResult,
     CaregiverCandidateSnapshot,
+    CoverageOutcome,
     CredentialRequirementSpec,
     ExistingAssignmentSpan,
     RetrievalBatch,
@@ -33,6 +39,13 @@ from app.domain.scheduling.types import (
     ShiftSchedulingContext,
     SkillRequirementSpec,
     SolverMode,
+    SolverTerminationStatus,
+)
+from app.domain.scheduling.week_time import (
+    WeekIntervalSlice,
+    compute_agency_week_bounds,
+    compute_existing_minutes_by_week,
+    split_interval_by_agency_weeks,
 )
 
 __all__ = [
@@ -40,6 +53,7 @@ __all__ = [
     "CandidateComplianceResult",
     "CandidateRetrievalEngine",
     "CaregiverCandidateSnapshot",
+    "CoverageOutcome",
     "CredentialRequirementSpec",
     "DEFAULT_BASELINE_CREDENTIALS",
     "DEFAULT_MAX_TRAVEL_KM",
@@ -58,11 +72,20 @@ __all__ = [
     "ShiftOptimizationOutcome",
     "ShiftSchedulingContext",
     "SkillRequirementSpec",
+    "SolverHook",
     "SolverMode",
+    "SolverTerminationStatus",
     "SolverWeights",
+    "TransferCheckResult",
     "TravelEstimate",
+    "WeekIntervalSlice",
+    "are_batch_shifts_sequentially_compatible",
     "compute_agency_week_bounds",
     "compute_candidate_marginal_cost",
+    "compute_existing_minutes_by_week",
     "estimate_region_travel",
+    "evaluate_sequential_transfer",
     "resolve_max_travel_km",
+    "resolve_transfer_buffer_minutes",
+    "split_interval_by_agency_weeks",
 ]

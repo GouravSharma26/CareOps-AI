@@ -20,6 +20,7 @@ from sqlalchemy import (
     UniqueConstraint,
     Uuid,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -71,7 +72,17 @@ class SchedulingRecommendation(UUIDPrimaryKeyMixin, Base):
             name="sched_rec_solver_mode",
         ),
         CheckConstraint(
-            "status IN ('proposed', 'partial', 'infeasible', 'superseded', 'reviewed')",
+            "solver_termination_status IN "
+            "('OPTIMAL', 'FEASIBLE', 'INFEASIBLE', 'UNKNOWN', 'MODEL_INVALID')",
+            name="sched_rec_solver_termination",
+        ),
+        CheckConstraint(
+            "coverage_outcome IN ('full', 'partial', 'uncovered')",
+            name="sched_rec_coverage_outcome",
+        ),
+        CheckConstraint(
+            "status IN "
+            "('proposed', 'partial', 'uncovered', 'infeasible', 'superseded', 'reviewed')",
             name="sched_rec_status",
         ),
         CheckConstraint("required_slots >= 1", name="sched_rec_required_positive"),
@@ -85,6 +96,13 @@ class SchedulingRecommendation(UUIDPrimaryKeyMixin, Base):
             "shift_id",
             "created_at",
         ),
+        Index(
+            "uq_sched_rec_one_active_per_shift",
+            "shift_id",
+            unique=True,
+            postgresql_where=text("status IN ('proposed', 'partial', 'uncovered', 'infeasible')"),
+            sqlite_where=text("status IN ('proposed', 'partial', 'uncovered', 'infeasible')"),
+        ),
     )
 
     agency_id: Mapped[UUID] = mapped_column(
@@ -96,8 +114,17 @@ class SchedulingRecommendation(UUIDPrimaryKeyMixin, Base):
     shift_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     batch_run_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True, index=True)
     solver_mode: Mapped[str] = mapped_column(String(32), nullable=False)
+    solver_termination_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="OPTIMAL", server_default="OPTIMAL"
+    )
+    coverage_outcome: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="uncovered", server_default="uncovered"
+    )
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     shift_version_snapshot: Mapped[int] = mapped_column(Integer, nullable=False)
+    credential_policy_hash: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="", server_default=""
+    )
     required_slots: Mapped[int] = mapped_column(Integer, nullable=False)
     filled_slots: Mapped[int] = mapped_column(Integer, nullable=False)
     objective_value: Mapped[int | None] = mapped_column(BigInteger, nullable=True)

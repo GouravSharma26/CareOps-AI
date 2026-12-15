@@ -1,7 +1,14 @@
-"""Deterministic synthetic region travel distance and time estimation."""
+"""Deterministic synthetic region travel distance and time estimation.
+
+NOTE: This module implements an explicit synthetic static region-matrix travel model
+and configurable directional overrides (`agency_settings["region_distances"]`).
+It is NOT a real-world geocoding or live road-routing service.
+"""
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 # Default symmetric inter-region travel distances (km, minutes) across synthetic regions.
 # Covers synthetic profile regions (Northside, Midtown, Westgate, Eastview) as well as
@@ -69,15 +76,30 @@ def estimate_region_travel(
     custom_edges = (
         agency_settings.get("region_distances") if isinstance(agency_settings, dict) else None
     )
+    directional_only = (
+        bool(agency_settings.get("directional_travel_only"))
+        if isinstance(agency_settings, dict)
+        else False
+    )
     if isinstance(custom_edges, dict):
         pair_key = f"{origin}->{destination}"
         reverse_key = f"{destination}->{origin}"
-        raw = custom_edges.get(pair_key) or custom_edges.get(reverse_key)
+        raw = custom_edges.get(pair_key)
+        if raw is None and not directional_only:
+            raw = custom_edges.get(reverse_key)
         if isinstance(raw, dict) and "distance_km" in raw and "travel_minutes" in raw:
             return TravelEstimate(
                 known=True,
                 distance_km=int(raw["distance_km"]),
                 travel_minutes=int(raw["travel_minutes"]),
+                origin_region=origin,
+                destination_region=destination,
+            )
+        if directional_only and origin != destination and reverse_key in custom_edges:
+            return TravelEstimate(
+                known=False,
+                distance_km=None,
+                travel_minutes=None,
                 origin_region=origin,
                 destination_region=destination,
             )
@@ -106,3 +128,140 @@ def resolve_max_travel_km(agency_settings: dict[str, Any] | None = None) -> int:
     if isinstance(agency_settings, dict) and "max_travel_km" in agency_settings:
         return max(1, int(agency_settings["max_travel_km"]))
     return DEFAULT_MAX_TRAVEL_KM
+
+
+def resolve_transfer_buffer_minutes(agency_settings: dict[str, Any] | None = None) -> int:
+    """Return optional minimum turnaround buffer minutes required between sequential shifts."""
+    if isinstance(agency_settings, dict) and "min_transfer_buffer_minutes" in agency_settings:
+        return max(0, int(agency_settings["min_transfer_buffer_minutes"]))
+    return 0
+
+
+@dataclass(frozen=True)
+class TransferCheckResult:
+    """Result of evaluating sequential transfer feasibility between two ordered shifts."""
+
+    feasible: bool
+    known: bool
+    origin_region: str
+    destination_region: str
+    gap_minutes: int
+    travel_minutes: int | None
+    buffer_minutes: int
+    required_minutes: int | None
+    message: str
+
+
+def evaluate_sequential_transfer(
+    *,
+    first_end_at: datetime,
+    first_region: str,
+    second_start_at: datetime,
+    second_region: str,
+    agency_settings: dict[str, Any] | None = None,
+    first_client_id: UUID | None = None,
+    second_client_id: UUID | None = None,
+) -> TransferCheckResult:
+    """Check whether `(first_region -> second_region)` transfer fits inside chronological gap."""
+    gap_minutes = int((second_start_at - first_end_at).total_seconds() // 60)
+    buffer_minutes = resolve_transfer_buffer_minutes(agency_settings)
+    if (
+        first_client_id is not None
+        and second_client_id is not None
+        and first_client_id == second_client_id
+    ):
+        feasible = gap_minutes >= buffer_minutes
+        return TransferCheckResult(
+            feasible=feasible,
+            known=True,
+            origin_region=first_region,
+            destination_region=second_region,
+            gap_minutes=gap_minutes,
+            travel_minutes=0,
+            buffer_minutes=buffer_minutes,
+            required_minutes=buffer_minutes,
+            message=(
+                f"Same-client sequential transition: {gap_minutes} min gap "
+                f"vs {buffer_minutes} min buffer"
+            ),
+        )
+
+    fail_closed = (
+        bool(agency_settings.get("fail_closed_unknown_travel", True))
+        if isinstance(agency_settings, dict)
+        else True
+    )
+    estimate = estimate_region_travel(
+        origin_region=first_region,
+        destination_region=second_region,
+        agency_settings=agency_settings,
+    )
+    if not estimate.known or estimate.travel_minutes is None:
+        return TransferCheckResult(
+            feasible=not fail_closed,
+            known=False,
+            origin_region=first_region,
+            destination_region=second_region,
+            gap_minutes=gap_minutes,
+            travel_minutes=None,
+            buffer_minutes=buffer_minutes,
+            required_minutes=None,
+            message=(
+                f"Unknown sequential transfer route '{first_region}' -> '{second_region}' "
+                f"(gap {gap_minutes} min)"
+            ),
+        )
+
+    required_minutes = estimate.travel_minutes + buffer_minutes
+    feasible = gap_minutes >= required_minutes
+    return TransferCheckResult(
+        feasible=feasible,
+        known=True,
+        origin_region=estimate.origin_region,
+        destination_region=estimate.destination_region,
+        gap_minutes=gap_minutes,
+        travel_minutes=estimate.travel_minutes,
+        buffer_minutes=buffer_minutes,
+        required_minutes=required_minutes,
+        message=(
+            f"Sequential transfer '{estimate.origin_region}' -> '{estimate.destination_region}': "
+            f"{gap_minutes} min gap vs {required_minutes} min required "
+            f"({estimate.travel_minutes} min travel + {buffer_minutes} min buffer)"
+        ),
+    )
+
+
+def are_batch_shifts_sequentially_compatible(
+    *,
+    start_a: datetime,
+    end_a: datetime,
+    region_a: str,
+    start_b: datetime,
+    end_b: datetime,
+    region_b: str,
+    agency_settings: dict[str, Any] | None = None,
+    client_a: UUID | None = None,
+    client_b: UUID | None = None,
+) -> bool:
+    """Single source of truth for overlap + directional sequential travel between two shifts."""
+    if end_a > start_b and start_a < end_b:
+        return False
+    if end_a <= start_b:
+        return evaluate_sequential_transfer(
+            first_end_at=end_a,
+            first_region=region_a,
+            second_start_at=start_b,
+            second_region=region_b,
+            agency_settings=agency_settings,
+            first_client_id=client_a,
+            second_client_id=client_b,
+        ).feasible
+    return evaluate_sequential_transfer(
+        first_end_at=end_b,
+        first_region=region_b,
+        second_start_at=start_a,
+        second_region=region_a,
+        agency_settings=agency_settings,
+        first_client_id=client_b,
+        second_client_id=client_a,
+    ).feasible

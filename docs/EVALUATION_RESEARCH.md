@@ -133,3 +133,13 @@ Executed via `.\.venv\Scripts\python.exe -m app.evaluation.run_benchmark --profi
 | `contention-stress-v1` (2 competing shifts) | `42` (canonical stress) | `0.5` (`1/2`) | `1.0` (`2/2`) | `2002200` (`uncovered=2000000`) | `3100` (`uncovered=0`) | `0` | `1.0` |
 
 Key observation: In `contention-stress-v1`, Greedy assigns the sole dual-region specialist to the nearby shift first and leaves the second remote shift uncovered (`50%` fill rate), whereas OR-Tools CP-SAT looks ahead globally across both shifts and allocates the generalist nearby and the specialist remotely to achieve `100%` coverage with zero compliance violations.
+
+## 13. Milestone 3.1 Hardened 50-Seed Multi-Scenario Suite (`m3.1-multi-seed-v1`)
+
+Executed via `.\.venv\Scripts\python.exe -m app.evaluation.run_benchmark --profile eval --seed 42 --include-stress --multi-seed 50` (using corrected split-week UTC/DST minutes, directional inter-shift sequential travel checks, SQL coarse retrieval, and pre-shift continuity):
+
+- **Deterministic report checksum:** `376ce4b7e4c575b089f597d280dc2c36233da8db793c3f906c489438bdc54037` (`seeds 1..50`)
+- **Overall Greedy Baseline (50 runs):** `FEASIBLE: 50`, mean fill rate `0.94`, compliance violations `0`, mean travel `6.65 km`, mean utilization stddev `514.4 bp`, mean runtime `0.16 ms`, mean objective `603810.0`.
+- **Overall OR-Tools CP-SAT (50 runs):** `OPTIMAL: 50`, mean fill rate `0.9687`, compliance violations `0`, mean travel `7.64 km`, mean utilization stddev `474.73 bp`, mean runtime `5.202 ms`, mean objective `322440.0`.
+- **Outcome across 50 seeds:** OR-Tools CP-SAT strictly won `36` seeds, tied `14` seeds, and lost `0` seeds against Greedy across 8 scenario families (`high_contention`, `multi_week_cross`, `sparse_availability`, `multi_staff`, `credential_expiry`, `high_weekly_workload`, `urgency_skew`, `sequential_travel`), achieving `7/7` wins in `high_contention` (`1.0` fill vs `0.7952`), `7/7` wins in `multi_week_cross`, and `6/6` wins in `sequential_travel`.
+- **Re-verified `eval` (`seed=42`, per-shift historical continuity):** Both solve `15/15` (`1.0` fill, `0` violations, `1.0` recall); OR-Tools `OPTIMAL` objective `15400` (`92.485 ms`) vs Greedy `FEASIBLE` objective `15800` (`2.59 ms`).

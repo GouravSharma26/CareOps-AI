@@ -3,16 +3,23 @@
 from collections import defaultdict
 from datetime import datetime
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfoNotFoundError
 
-from app.domain.scheduling.retrieval import compute_agency_week_bounds
-from app.domain.scheduling.travel import estimate_region_travel, resolve_max_travel_km
+from app.domain.scheduling.travel import (
+    estimate_region_travel,
+    evaluate_sequential_transfer,
+    resolve_max_travel_km,
+)
 from app.domain.scheduling.types import (
     CandidateComplianceResult,
     CaregiverCandidateSnapshot,
     RuleCheckResult,
     ShiftComplianceSummary,
     ShiftSchedulingContext,
+)
+from app.domain.scheduling.week_time import (
+    compute_existing_minutes_by_week,
+    split_interval_by_agency_weeks,
 )
 
 
@@ -70,7 +77,7 @@ class DeterministicComplianceEngine:
         shift: ShiftSchedulingContext,
         candidate: CaregiverCandidateSnapshot,
     ) -> CandidateComplianceResult:
-        """Run all 8 deterministic hard compliance rules for `(shift, candidate)`."""
+        """Run all 9 deterministic hard compliance rules for `(shift, candidate)`."""
         checks: list[RuleCheckResult] = [
             self._check_caregiver_active(candidate),
             self._check_duplicate_active_assignment(shift, candidate),
@@ -79,7 +86,13 @@ class DeterministicComplianceEngine:
             self._check_availability_coverage(shift, candidate),
             self._check_no_schedule_overlap(shift, candidate),
         ]
-        weekly_check, existing_week_minutes = self._check_weekly_hour_limit(shift, candidate)
+        (
+            weekly_check,
+            existing_week_minutes,
+            projected_week_minutes,
+            soft_overtime_minutes,
+            weekly_slices,
+        ) = self._check_weekly_hour_limit(shift, candidate)
         checks.append(weekly_check)
 
         region_check, travel_km, travel_minutes = self._check_regional_reachability(
@@ -87,13 +100,12 @@ class DeterministicComplianceEngine:
         )
         checks.append(region_check)
 
+        seq_travel_check = self._check_sequential_travel_feasibility(shift, candidate)
+        checks.append(seq_travel_check)
+
         eligible = all(chk.outcome == "pass" for chk in checks)
         rejection_reasons = [chk.message for chk in checks if chk.outcome == "fail"]
         unknown_reasons = [chk.message for chk in checks if chk.outcome == "unknown"]
-
-        projected_week_minutes = existing_week_minutes + shift.duration_minutes
-        soft_threshold = _resolve_soft_overtime_threshold(shift, candidate)
-        soft_overtime_minutes = max(0, projected_week_minutes - soft_threshold)
 
         preference_score = _compute_preference_score(shift, candidate)
         continuity_visits = candidate.client_continuity_visits.get(shift.client_id, 0)
@@ -117,6 +129,7 @@ class DeterministicComplianceEngine:
             preference_score=preference_score,
             continuity_visits=continuity_visits,
             skill_bonus=skill_bonus,
+            weekly_slices=weekly_slices,
         )
 
     def _check_caregiver_active(self, candidate: CaregiverCandidateSnapshot) -> RuleCheckResult:
@@ -424,9 +437,20 @@ class DeterministicComplianceEngine:
         self,
         shift: ShiftSchedulingContext,
         candidate: CaregiverCandidateSnapshot,
-    ) -> tuple[RuleCheckResult, int]:
+    ) -> tuple[RuleCheckResult, int, int, int, list[dict[str, Any]]]:
         try:
-            _ = ZoneInfo(shift.agency_timezone)
+            shift_slices = split_interval_by_agency_weeks(
+                start_at=shift.start_at,
+                end_at=shift.end_at,
+                agency_timezone=shift.agency_timezone,
+            )
+            existing_by_week = compute_existing_minutes_by_week(
+                spans=[
+                    (span.start_at, span.end_at, span.status)
+                    for span in candidate.existing_assignments
+                ],
+                agency_timezone=shift.agency_timezone,
+            )
         except ZoneInfoNotFoundError:
             return (
                 RuleCheckResult(
@@ -436,6 +460,9 @@ class DeterministicComplianceEngine:
                     message=f"Unknown agency timezone '{shift.agency_timezone}'",
                 ),
                 0,
+                0,
+                0,
+                [],
             )
 
         if candidate.max_weekly_minutes < 0:
@@ -447,43 +474,74 @@ class DeterministicComplianceEngine:
                     message="Invalid negative caregiver max_weekly_minutes",
                 ),
                 0,
+                0,
+                0,
+                [],
             )
 
-        week_start_utc, week_end_utc = compute_agency_week_bounds(
-            reference_utc=shift.start_at,
-            agency_timezone=shift.agency_timezone,
-        )
-        existing_minutes = 0
-        for span in candidate.existing_assignments:
-            if span.status not in ("confirmed", "completed"):
-                continue
-            clipped_start = max(span.start_at, week_start_utc)
-            clipped_end = min(span.end_at, week_end_utc)
-            if clipped_end > clipped_start:
-                existing_minutes += int((clipped_end - clipped_start).total_seconds() // 60)
+        soft_threshold = _resolve_soft_overtime_threshold(shift, candidate)
+        weekly_slices: list[dict[str, Any]] = []
+        exceeded_slices: list[dict[str, Any]] = []
+        total_soft_ot = 0
 
-        projected = existing_minutes + shift.duration_minutes
+        for sl in shift_slices:
+            ex_m = existing_by_week.get(sl.week_key, 0)
+            proj_m = ex_m + sl.minutes
+            ot_delta = max(0, proj_m - soft_threshold) - max(0, ex_m - soft_threshold)
+            total_soft_ot += ot_delta
+            entry: dict[str, Any] = {
+                "week_key": sl.week_key,
+                "week_start_utc": sl.week_start_utc.isoformat(),
+                "week_end_utc": sl.week_end_utc.isoformat(),
+                "existing_minutes": ex_m,
+                "shift_minutes": sl.minutes,
+                "projected_minutes": proj_m,
+                "max_weekly_minutes": candidate.max_weekly_minutes,
+                "soft_overtime_minutes": max(0, proj_m - soft_threshold),
+                "marginal_overtime_minutes": ot_delta,
+            }
+            weekly_slices.append(entry)
+            if proj_m > candidate.max_weekly_minutes:
+                exceeded_slices.append(entry)
+
+        if weekly_slices:
+            bottleneck = max(weekly_slices, key=lambda x: int(x["projected_minutes"]))
+            existing_minutes = int(bottleneck["existing_minutes"])
+            projected = int(bottleneck["projected_minutes"])
+            first_week_start = str(weekly_slices[0]["week_start_utc"])
+            last_week_end = str(weekly_slices[-1]["week_end_utc"])
+        else:
+            existing_minutes = 0
+            projected = 0
+            first_week_start = shift.start_at.isoformat()
+            last_week_end = shift.end_at.isoformat()
+
         details = {
             "existing_week_minutes": existing_minutes,
             "shift_duration_minutes": shift.duration_minutes,
             "projected_week_minutes": projected,
             "max_weekly_minutes": candidate.max_weekly_minutes,
-            "week_start_utc": week_start_utc.isoformat(),
-            "week_end_utc": week_end_utc.isoformat(),
+            "week_start_utc": first_week_start,
+            "week_end_utc": last_week_end,
+            "weekly_slices": weekly_slices,
         }
-        if projected > candidate.max_weekly_minutes:
+        if exceeded_slices:
+            first_ex = exceeded_slices[0]
             return (
                 RuleCheckResult(
                     rule_code="WEEKLY_HOUR_LIMIT",
                     outcome="fail",
                     evidence_ref=f"caregiver:{candidate.caregiver_id}",
                     message=(
-                        f"Projected weekly minutes ({projected}) exceed limit "
-                        f"({candidate.max_weekly_minutes})"
+                        f"Projected weekly minutes ({first_ex['projected_minutes']}) in week "
+                        f"{first_ex['week_key']} exceed limit ({candidate.max_weekly_minutes})"
                     ),
                     details=details,
                 ),
                 existing_minutes,
+                projected,
+                total_soft_ot,
+                weekly_slices,
             )
 
         return (
@@ -492,12 +550,111 @@ class DeterministicComplianceEngine:
                 outcome="pass",
                 evidence_ref=f"caregiver:{candidate.caregiver_id}",
                 message=(
-                    f"Projected weekly minutes ({projected}) within limit "
+                    f"Projected peak weekly minutes ({projected}) within limit "
                     f"({candidate.max_weekly_minutes})"
                 ),
                 details=details,
             ),
             existing_minutes,
+            projected,
+            total_soft_ot,
+            weekly_slices,
+        )
+
+    def _check_sequential_travel_feasibility(
+        self,
+        shift: ShiftSchedulingContext,
+        candidate: CaregiverCandidateSnapshot,
+    ) -> RuleCheckResult:
+        active_spans = [
+            span
+            for span in candidate.existing_assignments
+            if span.status in ("confirmed", "completed")
+        ]
+        prior_spans = [span for span in active_spans if span.end_at <= shift.start_at]
+        next_spans = [span for span in active_spans if span.start_at >= shift.end_at]
+
+        adjacent_checks: list[tuple[str, Any, Any]] = []
+        if prior_spans:
+            latest_end = max(s.end_at for s in prior_spans)
+            for span in prior_spans:
+                if span.end_at == latest_end:
+                    adjacent_checks.append(("prior_to_target", span, None))
+        if next_spans:
+            earliest_start = min(s.start_at for s in next_spans)
+            for span in next_spans:
+                if span.start_at == earliest_start:
+                    adjacent_checks.append(("target_to_future", None, span))
+
+        if not adjacent_checks:
+            return RuleCheckResult(
+                rule_code="SEQUENTIAL_TRAVEL_FEASIBILITY",
+                outcome="pass",
+                evidence_ref=f"caregiver:{candidate.caregiver_id}",
+                message="No sequential adjacent assignments requiring transfer check",
+            )
+
+        checked_details: list[dict[str, Any]] = []
+        for direction, prior_span, next_span in adjacent_checks:
+            if direction == "prior_to_target":
+                res = evaluate_sequential_transfer(
+                    first_end_at=prior_span.end_at,
+                    first_region=prior_span.service_region,
+                    second_start_at=shift.start_at,
+                    second_region=shift.service_region,
+                    agency_settings=shift.agency_settings,
+                    first_client_id=prior_span.client_id,
+                    second_client_id=shift.client_id,
+                )
+                ref_id = str(prior_span.assignment_id)
+            else:
+                res = evaluate_sequential_transfer(
+                    first_end_at=shift.end_at,
+                    first_region=shift.service_region,
+                    second_start_at=next_span.start_at,
+                    second_region=next_span.service_region,
+                    agency_settings=shift.agency_settings,
+                    first_client_id=shift.client_id,
+                    second_client_id=next_span.client_id,
+                )
+                ref_id = str(next_span.assignment_id)
+
+            info = {
+                "direction": direction,
+                "assignment_id": ref_id,
+                "origin_region": res.origin_region,
+                "destination_region": res.destination_region,
+                "gap_minutes": res.gap_minutes,
+                "required_minutes": res.required_minutes,
+                "travel_minutes": res.travel_minutes,
+                "buffer_minutes": res.buffer_minutes,
+                "known": res.known,
+                "feasible": res.feasible,
+            }
+            checked_details.append(info)
+            if not res.known and not res.feasible:
+                return RuleCheckResult(
+                    rule_code="SEQUENTIAL_TRAVEL_FEASIBILITY",
+                    outcome="unknown",
+                    evidence_ref=ref_id,
+                    message=res.message,
+                    details={"transfers": checked_details},
+                )
+            if not res.feasible:
+                return RuleCheckResult(
+                    rule_code="SEQUENTIAL_TRAVEL_FEASIBILITY",
+                    outcome="fail",
+                    evidence_ref=ref_id,
+                    message=res.message,
+                    details={"transfers": checked_details},
+                )
+
+        return RuleCheckResult(
+            rule_code="SEQUENTIAL_TRAVEL_FEASIBILITY",
+            outcome="pass",
+            evidence_ref=f"caregiver:{candidate.caregiver_id}",
+            message="All sequential inter-shift transfers feasible",
+            details={"transfers": checked_details},
         )
 
     def _check_regional_reachability(

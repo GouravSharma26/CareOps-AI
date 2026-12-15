@@ -1,7 +1,7 @@
 """Reproducible evaluation harness comparing Greedy baseline vs OR-Tools CP-SAT."""
 
 from collections import defaultdict
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from math import sqrt
 from typing import Any
@@ -22,7 +22,9 @@ from app.domain.scheduling import (
     ShiftSchedulingContext,
     SkillRequirementSpec,
     SolverWeights,
-    compute_agency_week_bounds,
+    are_batch_shifts_sequentially_compatible,
+    compute_existing_minutes_by_week,
+    split_interval_by_agency_weeks,
 )
 from app.domain.scheduling.compliance import _resolve_soft_overtime_threshold
 from app.repositories.scheduling_repository import SchedulingRepository
@@ -43,7 +45,7 @@ def build_problems_from_agency_db(
     session: Session,
     agency_id: UUID,
     shift_ids: list[UUID] | None = None,
-) -> tuple[list[SchedulingProblemInput], float]:
+) -> tuple[list[SchedulingProblemInput], float | None]:
     """Load uncovered/open shifts from PostgreSQL and compute Candidate Retrieval recall."""
     repo = SchedulingRepository(session)
     retrieval = CandidateRetrievalEngine(session)
@@ -55,7 +57,7 @@ def build_problems_from_agency_db(
         else repo.list_open_shift_ids(agency_id=agency_id)
     )
     if not target_ids:
-        return [], 1.0
+        return [], None
 
     filtered_batches = retrieval.retrieve_for_shifts(
         agency_id=agency_id, shift_ids=target_ids, include_all_for_audit=False
@@ -98,10 +100,10 @@ def build_problems_from_agency_db(
             )
         )
 
-    recall = (
+    recall: float | None = (
         float(total_retrieved_eligible) / float(total_true_eligible)
         if total_true_eligible > 0
-        else 1.0
+        else None
     )
     return problems, recall
 
@@ -111,7 +113,7 @@ def build_problems_from_synthetic_profile(
     profile: str = "eval",
     seed: int = 42,
     agency_index: int = 0,
-) -> tuple[list[SchedulingProblemInput], str, float]:
+) -> tuple[list[SchedulingProblemInput], str, float | None]:
     """Build reproducible scheduling problems directly from the seeded synthetic generator."""
     dataset = generate_synthetic_dataset(
         profile_name=profile, seed=seed, anchor_utc=DEFAULT_ANCHOR_UTC
@@ -169,15 +171,21 @@ def build_problems_from_synthetic_profile(
         for sh in dataset.shifts
         if sh.payload.agency_id == agency_id
     }
+    shift_region = {
+        sh.entity_id: sh.payload.service_region
+        for sh in dataset.shifts
+        if sh.payload.agency_id == agency_id
+    }
     cg_assigns: dict[UUID, list[ExistingAssignmentSpan]] = defaultdict(list)
     shift_assigns: dict[UUID, list[Any]] = defaultdict(list)
-    cg_continuity: dict[UUID, dict[UUID, int]] = defaultdict(lambda: defaultdict(int))
+    cg_continuity_events: dict[tuple[UUID, UUID], list[tuple[UUID, datetime]]] = defaultdict(list)
     for assign_rec in dataset.shift_assignments:
         if assign_rec.payload.agency_id != agency_id:
             continue
         shift_assigns[assign_rec.payload.shift_id].append(assign_rec.payload)
         if assign_rec.payload.status in ("confirmed", "completed"):
             cid = shift_client.get(assign_rec.payload.shift_id)
+            s_reg = shift_region.get(assign_rec.payload.shift_id, "")
             cg_assigns[assign_rec.payload.caregiver_id].append(
                 ExistingAssignmentSpan(
                     assignment_id=assign_rec.entity_id,
@@ -186,10 +194,13 @@ def build_problems_from_synthetic_profile(
                     status=assign_rec.payload.status,
                     start_at=assign_rec.payload.assignment_start_at,
                     end_at=assign_rec.payload.assignment_end_at,
+                    service_region=s_reg,
                 )
             )
             if cid is not None:
-                cg_continuity[assign_rec.payload.caregiver_id][cid] += 1
+                cg_continuity_events[(assign_rec.payload.caregiver_id, cid)].append(
+                    (assign_rec.payload.shift_id, assign_rec.payload.assignment_end_at)
+                )
 
     shift_reqs: dict[UUID, list[SkillRequirementSpec]] = defaultdict(list)
     for req_rec in dataset.shift_requirements:
@@ -225,10 +236,13 @@ def build_problems_from_synthetic_profile(
                 cg_avail[cg_rec.entity_id], key=lambda item: item["start_at"]
             ),
             existing_assignments=list(cg_assigns[cg_rec.entity_id]),
-            client_continuity_visits=dict(cg_continuity[cg_rec.entity_id]),
+            client_continuity_visits={},
         )
 
     problems: list[SchedulingProblemInput] = []
+    total_true_eligible = 0
+    total_retrieved_eligible = 0
+
     for sh_rec in dataset.shifts:
         if sh_rec.payload.agency_id != agency_id:
             continue
@@ -268,16 +282,56 @@ def build_problems_from_synthetic_profile(
                 a.caregiver_id for a in assigns if a.status in ("proposed", "confirmed")
             ),
         )
-        summary = compliance.evaluate_shift(shift=ctx, candidates=list(snapshots.values()))
+        per_shift_snaps: dict[UUID, CaregiverCandidateSnapshot] = {}
+        coarse_snaps: list[CaregiverCandidateSnapshot] = []
+        for cg_id, base_snap in snapshots.items():
+            prior_visits = sum(
+                1
+                for ex_sid, ex_end in cg_continuity_events.get((cg_id, ctx.client_id), [])
+                if ex_end <= ctx.start_at and ex_sid != ctx.shift_id
+            )
+            snap_s = replace(
+                base_snap,
+                client_continuity_visits={ctx.client_id: prior_visits} if prior_visits > 0 else {},
+            )
+            per_shift_snaps[cg_id] = snap_s
+
+            has_avail = any(
+                w["availability_status"] in ("available", "preferred")
+                and w["end_at"] > ctx.start_at
+                and w["start_at"] < ctx.end_at
+                for w in snap_s.availability_windows
+            )
+            if (
+                snap_s.status == "active"
+                and cg_id not in ctx.active_assignment_caregiver_ids
+                and has_avail
+            ):
+                coarse_snaps.append(snap_s)
+
+        full_summary = compliance.evaluate_shift(
+            shift=ctx, candidates=list(per_shift_snaps.values())
+        )
+        coarse_summary = compliance.evaluate_shift(shift=ctx, candidates=coarse_snaps)
+        true_ids = {c.caregiver_id for c in full_summary.candidates if c.eligible}
+        coarse_ids = {c.caregiver_id for c in coarse_summary.candidates if c.eligible}
+        total_true_eligible += len(true_ids)
+        total_retrieved_eligible += len(true_ids & coarse_ids)
+
         problems.append(
             SchedulingProblemInput(
                 shift=ctx,
-                snapshots_by_caregiver=snapshots,
-                compliance=summary,
+                snapshots_by_caregiver={s.caregiver_id: s for s in coarse_snaps},
+                compliance=coarse_summary,
             )
         )
 
-    return problems, dataset.checksum, 1.0
+    recall: float | None = (
+        float(total_retrieved_eligible) / float(total_true_eligible)
+        if total_true_eligible > 0
+        else None
+    )
+    return problems, dataset.checksum, recall
 
 
 def build_contention_stress_problems() -> list[SchedulingProblemInput]:
@@ -434,7 +488,7 @@ def evaluate_plan_metrics(
     *,
     plan: OptimizationPlan,
     problems: list[SchedulingProblemInput],
-    retrieval_recall: float,
+    retrieval_recall: float | None,
 ) -> StrategyBenchmarkMetricsRead:
     """Independently score a solver plan on coverage, compliance, travel, overtime, & fairness."""
     total_shifts = len(problems)
@@ -451,24 +505,34 @@ def evaluate_plan_metrics(
     total_continuity = 0
     preferred_matches = 0
 
-    assigned_intervals: dict[UUID, list[tuple[datetime, datetime]]] = defaultdict(list)
+    assigned_shifts: dict[UUID, list[ShiftSchedulingContext]] = defaultdict(list)
     cg_week_totals: dict[tuple[UUID, str], tuple[int, int, int]] = {}
 
     for prob in problems:
         shift = prob.shift
-        week_key = compute_agency_week_bounds(
-            reference_utc=shift.start_at,
+        shift_slices = split_interval_by_agency_weeks(
+            start_at=shift.start_at,
+            end_at=shift.end_at,
             agency_timezone=shift.agency_timezone,
-        )[0].isoformat()
+        )
 
         for cand in prob.compliance.candidates:
             if not cand.eligible:
                 continue
-            key = (cand.caregiver_id, week_key)
-            if key not in cg_week_totals:
-                snap = prob.snapshots_by_caregiver[cand.caregiver_id]
-                thresh = _resolve_soft_overtime_threshold(shift, snap)
-                cg_week_totals[key] = (cand.existing_week_minutes, cand.max_weekly_minutes, thresh)
+            snap = prob.snapshots_by_caregiver[cand.caregiver_id]
+            thresh = _resolve_soft_overtime_threshold(shift, snap)
+            ex_by_wk = compute_existing_minutes_by_week(
+                spans=[(sp.start_at, sp.end_at, sp.status) for sp in snap.existing_assignments],
+                agency_timezone=shift.agency_timezone,
+            )
+            for sl in shift_slices:
+                key = (cand.caregiver_id, sl.week_key)
+                if key not in cg_week_totals:
+                    cg_week_totals[key] = (
+                        ex_by_wk.get(sl.week_key, 0),
+                        cand.max_weekly_minutes,
+                        thresh,
+                    )
 
         cand_by_id = {c.caregiver_id: c for c in prob.compliance.candidates}
         outcome = plan.shift_outcomes[shift.shift_id]
@@ -477,18 +541,32 @@ def evaluate_plan_metrics(
             if cand_res is None or not cand_res.eligible:
                 compliance_violations += 1
             if any(
-                shift.end_at > ex_s and shift.start_at < ex_e
-                for ex_s, ex_e in assigned_intervals[alloc.caregiver_id]
+                not are_batch_shifts_sequentially_compatible(
+                    start_a=prior.start_at,
+                    end_a=prior.end_at,
+                    region_a=prior.service_region,
+                    start_b=shift.start_at,
+                    end_b=shift.end_at,
+                    region_b=shift.service_region,
+                    agency_settings=shift.agency_settings,
+                    client_a=prior.client_id,
+                    client_b=shift.client_id,
+                )
+                for prior in assigned_shifts[alloc.caregiver_id]
             ):
                 compliance_violations += 1
-            assigned_intervals[alloc.caregiver_id].append((shift.start_at, shift.end_at))
+            assigned_shifts[alloc.caregiver_id].append(shift)
 
-            key = (alloc.caregiver_id, week_key)
-            cur_m, cap_m, th_m = cg_week_totals[key]
-            new_m = cur_m + shift.duration_minutes
-            if new_m > cap_m:
+            exceeded_any_week = False
+            for sl in shift_slices:
+                key = (alloc.caregiver_id, sl.week_key)
+                cur_m, cap_m, th_m = cg_week_totals[key]
+                new_m = cur_m + sl.minutes
+                if new_m > cap_m:
+                    exceeded_any_week = True
+                cg_week_totals[key] = (new_m, cap_m, th_m)
+            if exceeded_any_week:
                 compliance_violations += 1
-            cg_week_totals[key] = (new_m, cap_m, th_m)
 
             total_travel_km += alloc.travel_km
             total_continuity += alloc.continuity_visits
@@ -511,6 +589,8 @@ def evaluate_plan_metrics(
 
     return StrategyBenchmarkMetricsRead(
         solver_mode=plan.solver_mode,
+        solver_termination_status=plan.solver_termination_status,
+        coverage_outcome=plan.coverage_outcome,
         total_shifts=total_shifts,
         total_required_slots=total_required,
         filled_slots=filled,
@@ -524,7 +604,7 @@ def evaluate_plan_metrics(
         workload_utilization_stddev_bp=round(stddev_bp, 2),
         total_continuity_visits=total_continuity,
         preferred_window_matches=preferred_matches,
-        retrieval_recall=round(retrieval_recall, 4),
+        retrieval_recall=round(retrieval_recall, 4) if retrieval_recall is not None else None,
         solver_runtime_ms=round(plan.runtime_ms, 3),
         objective_breakdown=ObjectiveBreakdownRead(**asdict(plan.objective_breakdown)),
     )
@@ -537,7 +617,7 @@ def run_paired_benchmark(
     profile: str,
     seed: int | None = None,
     dataset_checksum: str | None = None,
-    retrieval_recall: float = 1.0,
+    retrieval_recall: float | None = 1.0,
     weights: SolverWeights | None = None,
 ) -> BenchmarkRunResponse:
     """Execute Greedy Baseline and OR-Tools CP-SAT side-by-side on identical inputs."""
