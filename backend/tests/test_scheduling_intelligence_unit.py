@@ -24,6 +24,7 @@ from app.evaluation.multi_seed_suite import run_multi_seed_evaluation_suite
 from app.evaluation.scheduling_benchmark import (
     benchmark_synthetic_profile,
     build_contention_stress_problems,
+    build_multi_stop_travel_stress_problems,
     evaluate_plan_metrics,
     run_paired_benchmark,
 )
@@ -967,3 +968,228 @@ def test_p2_empty_eligible_recall_null_and_50_seed_evaluation_suite() -> None:
     assert suite_a.cpsat_win_count > suite_a.greedy_win_count
     assert suite_a.overall_cpsat.mean_total_objective < suite_a.overall_greedy.mean_total_objective
     assert suite_a.overall_cpsat.mean_fill_rate >= suite_a.overall_greedy.mean_fill_rate
+
+
+def test_m32_consecutive_selected_arc_chain_and_reversed_direction() -> None:
+    engine = DeterministicComplianceEngine()
+    base = datetime(2026, 12, 22, 13, 0, tzinfo=UTC)
+    chain_settings: dict[str, object] = {
+        "region_distances": {
+            "HubB->HubA": {"distance_km": 6, "travel_minutes": 15},
+            "HubB->HubB": {"distance_km": 2, "travel_minutes": 5},
+            "HubB->HubC": {"distance_km": 8, "travel_minutes": 20},
+            "HubA->HubB": {"distance_km": 6, "travel_minutes": 15},
+            "HubC->HubB": {"distance_km": 8, "travel_minutes": 45},
+            # HubA->HubC intentionally omitted => direct A->C is unknown (fail-closed)
+        },
+        "directional_travel_only": True,
+        "fail_closed_unknown_travel": True,
+    }
+    agency_id = uuid4()
+    s_a = _make_shift(
+        agency_id=agency_id,
+        start_at=base,
+        duration_hours=2,
+        service_region="HubA",
+        agency_settings=chain_settings,
+    )
+    s_b = _make_shift(
+        agency_id=agency_id,
+        start_at=base + timedelta(hours=2, minutes=30),
+        duration_hours=2,
+        service_region="HubB",
+        agency_settings=chain_settings,
+    )
+    s_c = _make_shift(
+        agency_id=agency_id,
+        start_at=base + timedelta(hours=5),
+        duration_hours=2,
+        service_region="HubC",
+        agency_settings=chain_settings,
+    )
+    cg_id = uuid4()
+    avail_all = [
+        {
+            "id": uuid4(),
+            "start_at": base - timedelta(hours=1),
+            "end_at": base + timedelta(hours=10),
+            "availability_status": "available",
+        }
+    ]
+    c_a = _make_candidate(
+        shift=s_a, caregiver_id=cg_id, home_region="HubB", availability_windows=avail_all
+    )
+    c_b = _make_candidate(
+        shift=s_b, caregiver_id=cg_id, home_region="HubB", availability_windows=avail_all
+    )
+    c_c = _make_candidate(
+        shift=s_c, caregiver_id=cg_id, home_region="HubB", availability_windows=avail_all
+    )
+
+    p_a = SchedulingProblemInput(
+        shift=s_a,
+        snapshots_by_caregiver={cg_id: c_a},
+        compliance=engine.evaluate_shift(shift=s_a, candidates=[c_a]),
+    )
+    p_b = SchedulingProblemInput(
+        shift=s_b,
+        snapshots_by_caregiver={cg_id: c_b},
+        compliance=engine.evaluate_shift(shift=s_b, candidates=[c_b]),
+    )
+    p_c = SchedulingProblemInput(
+        shift=s_c,
+        snapshots_by_caregiver={cg_id: c_c},
+        compliance=engine.evaluate_shift(shift=s_c, candidates=[c_c]),
+    )
+
+    # 1) A->B->C succeeds for both CP-SAT & Greedy even though direct A->C is unknown
+    for solver in (CPSATScheduler(), GreedyScheduler()):
+        plan = solver.solve([p_a, p_b, p_c])
+        assert plan.total_filled_slots == 3
+        metrics = evaluate_plan_metrics(plan=plan, problems=[p_a, p_b, p_c], retrieval_recall=1.0)
+        assert metrics.compliance_violations == 0
+
+    # 2) Without intervening B, direct A->C is unknown/impossible -> max 1 shift selected
+    for solver in (CPSATScheduler(), GreedyScheduler()):
+        plan_ac = solver.solve([p_a, p_c])
+        assert plan_ac.total_filled_slots == 1
+        assert (
+            evaluate_plan_metrics(
+                plan=plan_ac, problems=[p_a, p_c], retrieval_recall=1.0
+            ).compliance_violations
+            == 0
+        )
+
+    # 3) Multi-stop stress scenario passes cleanly under benchmark evaluation
+    stress_chain = build_multi_stop_travel_stress_problems()
+    chain_bench = run_paired_benchmark(
+        problems=stress_chain,
+        dataset_name="multi-stop-chain",
+        profile="multi_stop_stress",
+    )
+    assert chain_bench.ortools_cpsat.slot_fill_rate == 1.0
+    assert chain_bench.ortools_cpsat.compliance_violations == 0
+    assert chain_bench.greedy.compliance_violations == 0
+
+    # 4) Reversed direction: C -> B (45 min) with 30 min gap fails, whereas B -> C (20 min) passed
+    s_c_early = _make_shift(
+        agency_id=agency_id,
+        start_at=base,
+        duration_hours=2,
+        service_region="HubC",
+        agency_settings=chain_settings,
+    )
+    s_b_next = _make_shift(
+        agency_id=agency_id,
+        start_at=base + timedelta(hours=2, minutes=30),
+        duration_hours=2,
+        service_region="HubB",
+        agency_settings=chain_settings,
+    )
+    c_ce = _make_candidate(
+        shift=s_c_early, caregiver_id=cg_id, home_region="HubB", availability_windows=avail_all
+    )
+    c_bn = _make_candidate(
+        shift=s_b_next, caregiver_id=cg_id, home_region="HubB", availability_windows=avail_all
+    )
+    rev_probs = [
+        SchedulingProblemInput(
+            shift=s_c_early,
+            snapshots_by_caregiver={cg_id: c_ce},
+            compliance=engine.evaluate_shift(shift=s_c_early, candidates=[c_ce]),
+        ),
+        SchedulingProblemInput(
+            shift=s_b_next,
+            snapshots_by_caregiver={cg_id: c_bn},
+            compliance=engine.evaluate_shift(shift=s_b_next, candidates=[c_bn]),
+        ),
+    ]
+    for solver in (CPSATScheduler(), GreedyScheduler()):
+        rev_plan = solver.solve(rev_probs)
+        assert rev_plan.total_filled_slots == 1
+
+
+def test_m32_lexicographic_two_pass_and_pass2_timeout() -> None:
+    engine = DeterministicComplianceEngine()
+    base = datetime(2026, 12, 23, 13, 0, tzinfo=UTC)
+    agency_id = uuid4()
+
+    # Large synthetic scenario: 8 shifts competing across 4 caregivers; extreme soft weights
+    # (continuity_weight = 10_000_000, preference_weight = 10_000_000, uncovered_weight = 1)
+    # must NEVER sacrifice Pass 1 urgency-weighted coverage for soft rewards!
+    extreme_weights = SolverWeights(
+        uncovered_weight=1,
+        travel_weight=100,
+        continuity_weight=10_000_000,
+        preference_weight=10_000_000,
+        skill_weight=10_000_000,
+        max_time_seconds=5.0,
+    )
+    cgs = []
+    avail = [
+        {
+            "id": uuid4(),
+            "start_at": base - timedelta(hours=1),
+            "end_at": base + timedelta(hours=36),
+            "availability_status": "preferred",
+        }
+    ]
+    dummy_s = _make_shift(agency_id=agency_id, start_at=base, duration_hours=4)
+    for idx in range(4):
+        cgs.append(
+            _make_candidate(
+                shift=dummy_s,
+                code=f"CG-LEX-{idx}",
+                home_region="North",
+                availability_windows=avail,
+                client_continuity_visits={dummy_s.client_id: 5 if idx == 0 else 0},
+            )
+        )
+
+    probs: list[SchedulingProblemInput] = []
+    for idx in range(8):
+        # First 4 overlap cleanly at `base` (need all 4 caregivers), next 4 at `base + 6h`
+        start = base if idx < 4 else base + timedelta(hours=6)
+        sh = _make_shift(
+            agency_id=agency_id,
+            client_id=dummy_s.client_id,
+            start_at=start,
+            duration_hours=4,
+            urgency="critical" if idx < 4 else "high",
+        )
+        sh_cgs = [
+            _make_candidate(
+                shift=sh,
+                caregiver_id=c.caregiver_id,
+                code=c.synthetic_code,
+                home_region="North",
+                availability_windows=avail,
+                client_continuity_visits=c.client_continuity_visits,
+            )
+            for c in cgs
+        ]
+        probs.append(
+            SchedulingProblemInput(
+                shift=sh,
+                snapshots_by_caregiver={c.caregiver_id: c for c in sh_cgs},
+                compliance=engine.evaluate_shift(shift=sh, candidates=sh_cgs),
+            )
+        )
+
+    lex_plan = CPSATScheduler(weights=extreme_weights).solve(probs)
+    assert lex_plan.total_filled_slots == 8
+    assert lex_plan.coverage_outcome == "full"
+    assert lex_plan.solver_termination_status == "OPTIMAL"
+    assert lex_plan.pass1_termination_status == "OPTIMAL"
+    assert lex_plan.pass2_termination_status == "OPTIMAL"
+
+    # If Pass 2 times out with UNKNOWN after Pass 1 succeeded, coverage is still retained
+    # and plan reports FEASIBLE (never UNKNOWN / INFEASIBLE!).
+    timeout_pass2_plan = CPSATScheduler(
+        pass2_solve_fn=lambda _m, _t: (int(cp_model.UNKNOWN), None)
+    ).solve(probs)
+    assert timeout_pass2_plan.total_filled_slots == 8
+    assert timeout_pass2_plan.coverage_outcome == "full"
+    assert timeout_pass2_plan.solver_termination_status == "FEASIBLE"
+    assert timeout_pass2_plan.pass1_termination_status == "OPTIMAL"
+    assert timeout_pass2_plan.pass2_termination_status == "UNKNOWN"

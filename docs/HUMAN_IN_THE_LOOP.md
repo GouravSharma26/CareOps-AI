@@ -46,7 +46,7 @@ Do not use a single unexplained AI score as the only basis for approval.
 
 ## 5. Stale approval protection
 
-Approval must be tied to a proposal version and relevant record versions. If shift, availability, credential, or offer facts change after the proposal, approval becomes stale. The coordinator must review the refreshed proposal.
+Approval must be tied to a proposal version and relevant record versions. If shift, availability, credential, agency scheduling policy, or offer facts change after the proposal, approval becomes stale. Before creating or modifying any `ShiftAssignment` in the approval transaction, the backend must re-verify live caregiver status, credentials, skills, availability, weekly hours, and sequential schedule feasibility under row locks rather than assuming a recommendation remains valid indefinitely. The coordinator must review the refreshed proposal.
 
 ## 6. Escalation triggers
 

@@ -139,6 +139,7 @@ class SchedulingRecommendationRead(ORMBaseModel):
     status: str
     shift_version_snapshot: int
     credential_policy_hash: str = ""
+    scheduling_policy_fingerprint: str = ""
     required_slots: int
     filled_slots: int
     objective_value: int | None
@@ -189,6 +190,8 @@ class BatchOptimizeResponse(BaseModel):
     runtime_ms: float
     total_required_slots: int
     total_filled_slots: int
+    pass1_termination_status: SolverTerminationStatusSchema | None = None
+    pass2_termination_status: SolverTerminationStatusSchema | None = None
     objective_breakdown: ObjectiveBreakdownRead
     shifts: list[BatchShiftOutcomeRead]
 

@@ -31,7 +31,9 @@ from app.models.caregiver import Caregiver
 from app.models.client import Client
 from app.models.scheduling import SchedulingRecommendation
 from app.models.shift import Shift, ShiftAssignment
+from app.schemas.agency import AgencyUpdate
 from app.services.errors import ConflictError
+from app.services.operational_service import OperationalService
 from app.services.rate_limit import get_login_rate_limiter
 from app.services.scheduling_service import SchedulingService
 from app.simulation.seed import run_seed
@@ -83,6 +85,8 @@ def sched_test_env() -> Iterator[tuple[Engine, Settings, TestClient, dict[str, o
 
     cfg = Config(str(_ALEMBIC_INI))
     cfg.set_main_option("sqlalchemy.url", test_db_url)
+    command.upgrade(cfg, "head")
+    command.downgrade(cfg, "0006")
     command.upgrade(cfg, "head")
     command.downgrade(cfg, "0005")
     command.upgrade(cfg, "head")
@@ -801,3 +805,330 @@ def test_07_sql_coarse_filtering_historical_per_shift_continuity_and_null_recall
         assert all(
             sp.service_region == client_row.service_region for sp in cg_snap_t1.existing_assignments
         )
+
+
+def test_08_cross_week_adjacent_assignments_sql_travel_isolation(
+    sched_test_env: tuple[Engine, Settings, TestClient, dict[str, object]],
+) -> None:
+    engine, _settings, _client, ctx = sched_test_env
+    agency_a_id = UUID(str(ctx["agency_a_id"]))
+
+    with Session(engine) as session:
+        # Configure directional travel: Eastview -> Westgate requires 60 min; opposite 20 min.
+        agency = session.get(Agency, agency_a_id)
+        assert agency is not None
+        agency.timezone = "America/New_York"
+        agency.settings_json = {
+            "max_travel_km": 35,
+            "region_distances": {
+                "Eastview->Westgate": {"distance_km": 24, "travel_minutes": 60},
+                "Westgate->Eastview": {"distance_km": 24, "travel_minutes": 20},
+                "Westgate->Westgate": {"distance_km": 4, "travel_minutes": 10},
+                "Eastview->Eastview": {"distance_km": 4, "travel_minutes": 10},
+            },
+            "directional_travel_only": True,
+            "fail_closed_unknown_travel": True,
+        }
+        client_row = session.scalar(select(Client).where(Client.agency_id == agency_a_id))
+        assert client_row is not None
+        cg = Caregiver(
+            id=uuid4(),
+            agency_id=agency_a_id,
+            synthetic_code="CG-CROSSWK-01",
+            display_name="Cross Week Travel CG",
+            synthetic_phone="+1-555-0188",
+            status="active",
+            home_region="Westgate",
+            max_weekly_minutes=480,
+        )
+        session.add(cg)
+        session.flush()
+
+        # Copy valid credentials from first seeded caregiver
+        existing_cg = session.scalar(
+            select(Caregiver).where(
+                Caregiver.agency_id == agency_a_id,
+                Caregiver.id != cg.id,
+                Caregiver.status == "active",
+            )
+        )
+        assert existing_cg is not None
+
+        from app.models.credential import Credential
+
+        cred_t0 = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+        session.add_all(
+            [
+                Credential(
+                    id=uuid4(),
+                    agency_id=agency_a_id,
+                    caregiver_id=cg.id,
+                    credential_type="CPR_FIRST_AID",
+                    credential_number_synthetic="SYN-CW-CPR",
+                    status="valid",
+                    issued_at=cred_t0,
+                    expires_at=cred_t0 + timedelta(days=365),
+                    verification_source="synthetic_registry",
+                ),
+                Credential(
+                    id=uuid4(),
+                    agency_id=agency_a_id,
+                    caregiver_id=cg.id,
+                    credential_type="BACKGROUND_CHECK",
+                    credential_number_synthetic="SYN-CW-BG",
+                    status="valid",
+                    issued_at=cred_t0,
+                    expires_at=cred_t0 + timedelta(days=365),
+                    verification_source="synthetic_registry",
+                ),
+            ]
+        )
+
+        # Week 1 Sunday 22:00 - 23:50 EST (2027-02-08 03:00 - 04:50 UTC) in Eastview
+        # Note Mon 00:00 EST Week 2 = 2027-02-08 05:00 UTC!
+        # Target Week 2 shift = Monday 00:30 - 04:30 EST (05:30 - 09:30 UTC) in Westgate (40m gap)
+        sh_sun_w1 = Shift(
+            id=uuid4(),
+            agency_id=agency_a_id,
+            client_id=client_row.id,
+            external_ref="SH-CW-SUN1",
+            start_at=datetime(2027, 2, 8, 3, 0, tzinfo=UTC),
+            end_at=datetime(2027, 2, 8, 4, 50, tzinfo=UTC),
+            timezone="America/New_York",
+            service_region="Eastview",
+            status="completed",
+            urgency="low",
+            required_staff_count=1,
+        )
+        client_other = Client(
+            id=uuid4(),
+            agency_id=agency_a_id,
+            synthetic_code="CL-CW-02",
+            display_name="Cross Week Client 2",
+            service_region="Westgate",
+            service_address_synthetic="100 Synthetic Way",
+            status="active",
+        )
+        session.add(client_other)
+        session.flush()
+
+        sh_mon_w2 = Shift(
+            id=uuid4(),
+            agency_id=agency_a_id,
+            client_id=client_other.id,
+            external_ref="SH-CW-MON2",
+            start_at=datetime(2027, 2, 8, 5, 30, tzinfo=UTC),
+            end_at=datetime(2027, 2, 8, 9, 30, tzinfo=UTC),
+            timezone="America/New_York",
+            service_region="Westgate",
+            status="uncovered",
+            urgency="high",
+            required_staff_count=1,
+        )
+        # Week 3 Monday 00:15 - 03:15 EST future shift & Week 2 Sunday 22:00 - 23:55 EST (20m gap)
+        sh_mon_w3_fut = Shift(
+            id=uuid4(),
+            agency_id=agency_a_id,
+            client_id=client_row.id,
+            external_ref="SH-CW-MON3-FUT",
+            start_at=datetime(2027, 2, 15, 5, 15, tzinfo=UTC),
+            end_at=datetime(2027, 2, 15, 8, 15, tzinfo=UTC),
+            timezone="America/New_York",
+            service_region="Westgate",
+            status="assigned",
+            urgency="low",
+            required_staff_count=1,
+        )
+        sh_sun_w2_late = Shift(
+            id=uuid4(),
+            agency_id=agency_a_id,
+            client_id=client_other.id,
+            external_ref="SH-CW-SUN2-LATE",
+            start_at=datetime(2027, 2, 15, 3, 0, tzinfo=UTC),
+            end_at=datetime(2027, 2, 15, 4, 55, tzinfo=UTC),
+            timezone="America/New_York",
+            service_region="Eastview",
+            status="uncovered",
+            urgency="high",
+            required_staff_count=1,
+        )
+        session.add_all([sh_sun_w1, sh_mon_w2, sh_mon_w3_fut, sh_sun_w2_late])
+        session.flush()
+
+        session.add_all(
+            [
+                ShiftAssignment(
+                    id=uuid4(),
+                    agency_id=agency_a_id,
+                    shift_id=sh_sun_w1.id,
+                    caregiver_id=cg.id,
+                    status="completed",
+                    assignment_start_at=sh_sun_w1.start_at,
+                    assignment_end_at=sh_sun_w1.end_at,
+                ),
+                ShiftAssignment(
+                    id=uuid4(),
+                    agency_id=agency_a_id,
+                    shift_id=sh_mon_w3_fut.id,
+                    caregiver_id=cg.id,
+                    status="confirmed",
+                    assignment_start_at=sh_mon_w3_fut.start_at,
+                    assignment_end_at=sh_mon_w3_fut.end_at,
+                ),
+                CaregiverAvailability(
+                    id=uuid4(),
+                    agency_id=agency_a_id,
+                    caregiver_id=cg.id,
+                    start_at=sh_mon_w2.start_at - timedelta(hours=1),
+                    end_at=sh_mon_w2.end_at + timedelta(hours=1),
+                    availability_status="available",
+                ),
+                CaregiverAvailability(
+                    id=uuid4(),
+                    agency_id=agency_a_id,
+                    caregiver_id=cg.id,
+                    start_at=sh_sun_w2_late.start_at - timedelta(hours=1),
+                    end_at=sh_sun_w2_late.end_at + timedelta(hours=1),
+                    availability_status="available",
+                ),
+            ]
+        )
+        session.commit()
+
+        # Retrieve Mon W2 and Sun W2 late:
+        # Both must retrieve their respective out-of-week neighbor (`adjacent_assignments`),
+        # reject insufficient travel (40m < 60m & 20m < 60m), and keep W2 existing hours = 0!
+        from app.domain.scheduling.compliance import DeterministicComplianceEngine
+
+        comp = DeterministicComplianceEngine()
+        batches = CandidateRetrievalEngine(session).retrieve_for_shifts(
+            agency_id=agency_a_id,
+            shift_ids=[sh_mon_w2.id, sh_sun_w2_late.id],
+            include_all_for_audit=False,
+        )
+
+        # Case 1: Mon W2 sees prior Sun W1 (Eastview -> Westgate 40m gap < 60m => FAIL)
+        snap_m2 = next(
+            c for c in batches[sh_mon_w2.id].retrieved_candidates if c.caregiver_id == cg.id
+        )
+        assert any(
+            a.shift_id == sh_sun_w1.id and a.service_region == "Eastview"
+            for a in snap_m2.adjacent_assignments
+        )
+        res_m2 = comp.evaluate_candidate(shift=batches[sh_mon_w2.id].shift, candidate=snap_m2)
+        assert res_m2.eligible is False
+        assert res_m2.existing_week_minutes == 0  # Sunday W1 not counted in Week 2!
+        assert {r.rule_code: r.outcome for r in res_m2.rule_checks}[
+            "SEQUENTIAL_TRAVEL_FEASIBILITY"
+        ] == "fail"
+
+        # Case 2: Sun W2 sees future Mon W3 (Eastview -> Westgate 20m gap < 60m => FAIL)
+        snap_s2 = next(
+            c for c in batches[sh_sun_w2_late.id].retrieved_candidates if c.caregiver_id == cg.id
+        )
+        assert any(
+            a.shift_id == sh_mon_w3_fut.id and a.service_region == "Westgate"
+            for a in snap_s2.adjacent_assignments
+        )
+        res_s2 = comp.evaluate_candidate(shift=batches[sh_sun_w2_late.id].shift, candidate=snap_s2)
+        assert res_s2.eligible is False
+        assert res_s2.existing_week_minutes == 0
+        assert {r.rule_code: r.outcome for r in res_s2.rule_checks}[
+            "SEQUENTIAL_TRAVEL_FEASIBILITY"
+        ] == "fail"
+
+        # Case 3: Update Eastview->Westgate travel time to 30m:
+        # Mon W2 (40m >= 30m) PASSES with existing_week_minutes == 0,
+        # Sun W2 late (20m < 30m) still FAILS!
+        agency.settings_json = {
+            **agency.settings_json,
+            "region_distances": {
+                **agency.settings_json["region_distances"],
+                "Eastview->Westgate": {"distance_km": 18, "travel_minutes": 30},
+            },
+        }
+        session.commit()
+
+        batches_ok = CandidateRetrievalEngine(session).retrieve_for_shifts(
+            agency_id=agency_a_id,
+            shift_ids=[sh_mon_w2.id, sh_sun_w2_late.id],
+            include_all_for_audit=False,
+        )
+        snap_m2_ok = next(
+            c for c in batches_ok[sh_mon_w2.id].retrieved_candidates if c.caregiver_id == cg.id
+        )
+        res_m2_ok = comp.evaluate_candidate(
+            shift=batches_ok[sh_mon_w2.id].shift, candidate=snap_m2_ok
+        )
+        assert res_m2_ok.eligible is True
+        assert res_m2_ok.existing_week_minutes == 0
+        assert res_m2_ok.projected_week_minutes == 240
+
+        snap_s2_still_fail = next(
+            c for c in batches_ok[sh_sun_w2_late.id].retrieved_candidates if c.caregiver_id == cg.id
+        )
+        assert (
+            comp.evaluate_candidate(
+                shift=batches_ok[sh_sun_w2_late.id].shift, candidate=snap_s2_still_fail
+            ).eligible
+            is False
+        )
+
+
+def test_09_scheduling_policy_fingerprint_invalidation_and_concurrency(
+    sched_test_env: tuple[Engine, Settings, TestClient, dict[str, object]],
+) -> None:
+    engine, _settings, client, ctx = sched_test_env
+    agency_a_id = UUID(str(ctx["agency_a_id"]))
+    shift_a_id = UUID(str(ctx["open_shift_a_id"]))
+    admin_headers = _login_bearer(
+        client, "sched.admin.a@northstar.synthetic", "SchedAdminPass#2026"
+    )
+
+    # 1) Create fresh active recommendation recording non-empty scheduling_policy_fingerprint
+    with Session(engine) as session:
+        rec = SchedulingService(session).generate_shift_recommendation(
+            agency_id=agency_a_id,
+            shift_id=shift_a_id,
+            actor_id="admin:fp-baseline",
+            persist=True,
+        )
+        assert rec.id is not None
+        assert len(rec.scheduling_policy_fingerprint) == 64
+        rec_id = rec.id
+
+    # 2) Updating agency settings via PATCH /agencies/me supersedes active proposals
+    patch_resp = client.patch(
+        "/api/v1/agencies/me",
+        headers=admin_headers,
+        json={"settings_json": {"max_travel_km": 25, "min_transfer_buffer_minutes": 10}},
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    with Session(engine) as session:
+        rec_row = session.get(SchedulingRecommendation, rec_id)
+        assert rec_row is not None
+        assert rec_row.status == "superseded"
+
+    # 3) Concurrent agency policy change between retrieval and persistence -> 409 ConflictError
+    def _mutate_agency_policy_mid_flight(_sids: list[UUID]) -> None:
+        with Session(engine) as other:
+            OperationalService(other).update_my_agency(
+                agency_a_id,
+                AgencyUpdate(
+                    settings_json={
+                        "max_travel_km": 20,
+                        "min_transfer_buffer_minutes": 15,
+                        "soft_overtime_threshold_minutes": 1900,
+                    }
+                ),
+            )
+
+    with Session(engine) as session:
+        with pytest.raises(ConflictError, match="Scheduling policy"):
+            SchedulingService(session).generate_shift_recommendation(
+                agency_id=agency_a_id,
+                shift_id=shift_a_id,
+                actor_id="admin:stale-policy",
+                persist=True,
+                before_persist_hook=_mutate_agency_policy_mid_flight,
+            )

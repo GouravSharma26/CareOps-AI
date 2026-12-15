@@ -63,24 +63,20 @@ Let:
 
 ### Hard Constraints (Never Relaxed)
 1. **Slot coverage balance:** $\sum_{g \in E_s} x_{s,g} + u_s = r_s \quad \forall s \in S$.
-2. **Batch interval non-overlap & directional sequential travel:** For every caregiver $g$ and every shift pair $(s_1, s_2)$ that either overlaps or lacks sufficient directional transfer time (`evaluate_sequential_transfer` + `min_transfer_buffer_minutes`), where $g \in E_{s_1} \cap E_{s_2}$,
-   $$x_{s_1,g} + x_{s_2,g} \le 1$$
+2. **Consecutive selected-shift travel & interval non-overlap:** For each caregiver $g$ and their candidate shifts sorted chronologically $s_0 < s_1 < \dots < s_{k-1}$:
+   - Overlapping pair $(s_i, s_j)$: $x_{i,g} + x_{j,g} \le 1$.
+   - Disjoint pair $(s_i.\text{end\_at} \le s_j.\text{start\_at})$ whose direct transfer $s_i \to s_j$ is infeasible/unknown (`evaluate_sequential_transfer` + `min_transfer_buffer_minutes`): let $M_{i,j} = \{m \mid s_i.\text{end\_at} \le s_m.\text{start\_at} \land s_m.\text{end\_at} \le s_j.\text{start\_at}\}$; constrain active consecutive arcs via:
+     $$x_{i,g} + x_{j,g} - \sum_{m \in M_{i,j}} x_{m,g} \le 1$$
+     So intermediate stop(s) break non-adjacent travel restrictions while any active adjacent impossible step remains forbidden.
 3. **Split-week working-hour ceiling:** Splitting shift $s$ at agency-local Monday 00:00 boundaries yields $d_{s,w}$ elapsed physical minutes inside week $w$, and for every caregiver-week $(g, w)$:
    $$\text{existing\_week\_minutes}_{g,w} + \sum_{s,\, g \in E_s} d_{s,w} \, x_{s,g} \le \text{max\_weekly\_minutes}_g$$
 
-### Termination vs Coverage Separation
-- **Solver termination status:** `OPTIMAL`, `FEASIBLE`, `INFEASIBLE`, `UNKNOWN`, `MODEL_INVALID` (preserved directly from OR-Tools). `UNKNOWN` and `MODEL_INVALID` never emit proven infeasibility claims.
-- **Coverage outcome:** `full`, `partial`, `uncovered`. A time-bounded incumbent retains `FEASIBLE` termination alongside `partial` or `full` coverage.
-
-### Soft Constraints & Integer Objective Function
-Minimize total integer cost:
-$$\min \; 1{,}000{,}000 \sum_{s \in S} \omega_s u_s \;+\; 100 \sum_{s,g} \text{travel\_km}_{s,g} \, x_{s,g} \;+\; 10 \sum_{g,w} o_{g,w} \;+\; 2 \, M_{\max} \;-\; 15 \sum_{s,g} \text{pref\_score}_{s,g} \, x_{s,g} \;-\; 500 \sum_{s,g} \text{continuity\_score}_{s,g} \, x_{s,g} \;-\; 100 \sum_{s,g} \text{skill\_bonus}_{s,g} \, x_{s,g}$$
-
-- **Uncovered penalty (`1,000,000 * omega_s`)** ensures maximum feasible shift coverage weighted by shift urgency before soft trade-offs.
-- **Travel penalty (`100` per km)** prefers caregivers in or near the client's service region.
-- **Soft overtime penalty (`10` per min above 80% weekly cap)** avoids pushing caregivers close to burnout when balanced alternatives exist.
-- **Fairness penalty (`2` per utilization basis point)** minimizes peak utilization imbalance ($M_{\max}$).
-- **Preference (`15`), Continuity (`500` per historical confirmed/completed client visit up to 5), and Skill proficiency (`100` per excess proficiency point)** reward quality of match.
+### Lexicographic Two-Pass Objective & Termination Separation
+- **Pass 1 (Coverage Maximization):** Minimize weighted uncovered slots $\sum_{s \in S} \omega_s u_s$.
+- **Pass 2 (Soft Optimization with Fixed Coverage Floor):** Fix $\sum_{s \in S} \omega_s u_s \le U_1^*$ (from Pass 1) and minimize soft costs:
+  $$\min \; 100 \sum_{s,g} \text{travel\_km}_{s,g} \, x_{s,g} \;+\; 10 \sum_{g,w} o_{g,w} \;+\; 2 \, M_{\max} \;-\; 15 \sum_{s,g} \text{pref\_score}_{s,g} \, x_{s,g} \;-\; 500 \sum_{s,g} \text{continuity\_score}_{s,g} \, x_{s,g} \;-\; 100 \sum_{s,g} \text{skill\_bonus}_{s,g} \, x_{s,g}$$
+  Because coverage is hard-constrained after Pass 1, soft rewards cannot sacrifice avoidable coverage regardless of weight magnitude.
+- **Termination vs Coverage:** Preserves `OPTIMAL`, `FEASIBLE`, `INFEASIBLE`, `UNKNOWN`, `MODEL_INVALID` alongside `full`/`partial`/`uncovered`. If Pass 2 times out (`UNKNOWN`), Pass 1's feasible incumbent and coverage bound are retained and reported as `FEASIBLE`.
 
 ---
 
@@ -95,14 +91,19 @@ No changes are made to migrations `0001`–`0004` or Neon. Forward migrations in
    - Enforces at most one active (`proposed`/`partial`/`uncovered`/`infeasible`) recommendation per shift at the PostgreSQL layer via partial unique index `uq_sched_rec_one_active_per_shift`.
    - Serializes writes with `ORDER BY id ASC FOR UPDATE` shift locks, re-checks `shift.version`, confirmed count, and `credential_policy_hash` prior to atomic single/batch commit, and automatically supersedes active proposals when credential policies change.
 
+3. **`0007_add_scheduling_policy_fingerprint` (Milestone 3.2):**
+   - Adds `scheduling_policy_fingerprint` (`String(64)`) capturing canonical hashes of `agency.timezone`, `agency.settings_json` (including `region_distances`, `max_travel_km`, `min_transfer_buffer_minutes`, `fail_closed_unknown_travel`, `soft_overtime_threshold_minutes`, `required_credentials`), explicit/default `credential_requirements`, and `skill_requirements`.
+   - Updating agency scheduling policies (`PATCH /agencies/me`) or shift requirements supersedes active proposals transactionally, and persistence locks `Agency` (`FOR SHARE`) then `Shift` (`FOR UPDATE`) to reject concurrent policy drift with `409`.
+   - *Future approval invariant (Milestone 6):* Proposals remain strictly read-only snapshots and are never assumed indefinitely valid; approval transactions must lock target records and revalidate live caregiver status, credentials, skills, availability, weekly hours, and sequential schedule feasibility prior to creating any `ShiftAssignment`.
+
 *Note on Synthetic Travel Matrix:* `estimate_region_travel` models synthetic inter-region distances/minutes (including directional custom overrides via `agency_settings["region_distances"]`) rather than a live road-routing API.
 
 ---
 
 ## 5. Benchmark Dataset and Baseline Comparison Methodology
 
-- **Datasets**: Deterministic seeded synthetic datasets (`small` and `eval` profiles), `contention-stress-v1`, plus the **50-seed multi-scenario suite** (`run_multi_seed_evaluation_suite`, `m3.1-multi-seed-v1`) covering 8 families (`high_contention`, `multi_week_cross`, `sparse_availability`, `multi_staff`, `credential_expiry`, `high_weekly_workload`, `urgency_skew`, `sequential_travel`).
-- **Candidate Retrieval & Historical Continuity**: Coarse filtering runs in PostgreSQL (`status == 'active'` + `EXISTS` positive overlapping availability + excluding single-shift already-active assignments) before loading relationships. Continuity counts strictly `confirmed`/`completed` assignments with `assignment_end_at <= target_shift.start_at`, computed separately per shift. Ground-truth recall returns `null` (unavailable) when `true_eligible == 0`.
+- **Datasets**: Deterministic seeded synthetic datasets (`small` and `eval` profiles), `contention-stress-v1`, `multi-stop-travel-stress-v1` (3-stop A→B→C chain with unmapped direct A→C), plus the **50-seed multi-scenario suite** (`run_multi_seed_evaluation_suite`, `m3.1-multi-seed-v1`) covering 8 families (`high_contention`, `multi_week_cross`, `sparse_availability`, `multi_staff`, `credential_expiry`, `high_weekly_workload`, `urgency_skew`, `sequential_travel`).
+- **Candidate Retrieval & Cross-Week Sequential Travel**: Weekly-hour queries stay bounded to calendar weeks (`[min_week_start, max_week_end]`), while a separate `ROW_NUMBER()` PostgreSQL CTE retrieves each candidate's nearest `confirmed`/`completed` preceding (`end_at <= start_at`) and following (`start_at >= end_at`) assignment across week boundaries (e.g., Sunday 23:50 → Monday 00:30 or next-Monday) with actual `client_id` and `service_region`. Continuity counts strictly `confirmed`/`completed` assignments ending `<= target_shift.start_at`, computed separately per shift. Ground-truth recall returns `null` when `true_eligible == 0`.
 - **Paired Comparison**:
   1. **Greedy Baseline**: Orders uncovered shifts by urgency descending then `start_at` ascending, selecting compliant candidates greedily by `(travel_km, -continuity_score, existing_week_minutes, -pref_score, -skill_bonus, synthetic_code)` while enforcing live batch overlap & weekly hour state.
   2. **OR-Tools CP-SAT Solver**: Solves the global integer linear model jointly over all target shifts and shared caregivers.

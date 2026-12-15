@@ -4,10 +4,10 @@ from collections import defaultdict
 from dataclasses import replace
 from datetime import datetime
 from time import perf_counter
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import and_, exists, func, or_, select
+from sqlalchemy import DateTime, Uuid, and_, column, exists, func, or_, select, union_all, values
 from sqlalchemy.orm import Session, selectinload
 
 from app.domain.scheduling.types import (
@@ -262,6 +262,154 @@ class CandidateRetrievalEngine:
                     )
                 )
 
+        # Separate cross-week nearest preceding & following confirmed/completed spans
+        # per `(target_shift_id, caregiver_id)` so Sunday->Monday and next-week sequential
+        # travel boundaries are never clipped by weekly-hour query bounds.
+        adjacent_by_shift_cg: dict[tuple[UUID, UUID], list[ExistingAssignmentSpan]] = defaultdict(
+            list
+        )
+        if narrowed_cg_ids and shift_contexts:
+            target_rows = [
+                (ctx.shift_id, ctx.start_at, ctx.end_at) for ctx in shift_contexts.values()
+            ]
+            targets_cte = (
+                values(
+                    column("target_shift_id", Uuid(as_uuid=True)),
+                    column("target_start_at", DateTime(timezone=True)),
+                    column("target_end_at", DateTime(timezone=True)),
+                    name="target_shifts",
+                )
+                .data(target_rows)
+                .cte("target_shifts_cte")
+            )
+
+            prior_inner = (
+                select(
+                    targets_cte.c.target_shift_id.label("target_shift_id"),
+                    ShiftAssignment.id.label("assignment_id"),
+                    ShiftAssignment.shift_id.label("shift_id"),
+                    ShiftAssignment.caregiver_id.label("caregiver_id"),
+                    Shift.client_id.label("client_id"),
+                    ShiftAssignment.status.label("status"),
+                    ShiftAssignment.assignment_start_at.label("assignment_start_at"),
+                    ShiftAssignment.assignment_end_at.label("assignment_end_at"),
+                    Shift.service_region.label("service_region"),
+                    func.row_number()
+                    .over(
+                        partition_by=(targets_cte.c.target_shift_id, ShiftAssignment.caregiver_id),
+                        order_by=(
+                            ShiftAssignment.assignment_end_at.desc(),
+                            ShiftAssignment.id.asc(),
+                        ),
+                    )
+                    .label("rn"),
+                )
+                .select_from(ShiftAssignment)
+                .join(
+                    Shift,
+                    and_(
+                        ShiftAssignment.shift_id == Shift.id,
+                        Shift.agency_id == ShiftAssignment.agency_id,
+                    ),
+                )
+                .join(
+                    targets_cte,
+                    ShiftAssignment.assignment_end_at <= targets_cte.c.target_start_at,
+                )
+                .where(
+                    ShiftAssignment.agency_id == agency_id,
+                    ShiftAssignment.caregiver_id.in_(narrowed_cg_ids),
+                    ShiftAssignment.status.in_(("confirmed", "completed")),
+                )
+            ).subquery("prior_ranked")
+
+            next_inner = (
+                select(
+                    targets_cte.c.target_shift_id.label("target_shift_id"),
+                    ShiftAssignment.id.label("assignment_id"),
+                    ShiftAssignment.shift_id.label("shift_id"),
+                    ShiftAssignment.caregiver_id.label("caregiver_id"),
+                    Shift.client_id.label("client_id"),
+                    ShiftAssignment.status.label("status"),
+                    ShiftAssignment.assignment_start_at.label("assignment_start_at"),
+                    ShiftAssignment.assignment_end_at.label("assignment_end_at"),
+                    Shift.service_region.label("service_region"),
+                    func.row_number()
+                    .over(
+                        partition_by=(targets_cte.c.target_shift_id, ShiftAssignment.caregiver_id),
+                        order_by=(
+                            ShiftAssignment.assignment_start_at.asc(),
+                            ShiftAssignment.id.asc(),
+                        ),
+                    )
+                    .label("rn"),
+                )
+                .select_from(ShiftAssignment)
+                .join(
+                    Shift,
+                    and_(
+                        ShiftAssignment.shift_id == Shift.id,
+                        Shift.agency_id == ShiftAssignment.agency_id,
+                    ),
+                )
+                .join(
+                    targets_cte,
+                    ShiftAssignment.assignment_start_at >= targets_cte.c.target_end_at,
+                )
+                .where(
+                    ShiftAssignment.agency_id == agency_id,
+                    ShiftAssignment.caregiver_id.in_(narrowed_cg_ids),
+                    ShiftAssignment.status.in_(("confirmed", "completed")),
+                )
+            ).subquery("next_ranked")
+
+            prior_top = select(
+                prior_inner.c.target_shift_id,
+                prior_inner.c.assignment_id,
+                prior_inner.c.shift_id,
+                prior_inner.c.caregiver_id,
+                prior_inner.c.client_id,
+                prior_inner.c.status,
+                prior_inner.c.assignment_start_at,
+                prior_inner.c.assignment_end_at,
+                prior_inner.c.service_region,
+            ).where(prior_inner.c.rn == 1)
+
+            next_top = select(
+                next_inner.c.target_shift_id,
+                next_inner.c.assignment_id,
+                next_inner.c.shift_id,
+                next_inner.c.caregiver_id,
+                next_inner.c.client_id,
+                next_inner.c.status,
+                next_inner.c.assignment_start_at,
+                next_inner.c.assignment_end_at,
+                next_inner.c.service_region,
+            ).where(next_inner.c.rn == 1)
+
+            adj_rows = self._session.execute(union_all(prior_top, next_top)).all()
+            for row in adj_rows:
+                t_shift_id = cast(UUID, row[0])
+                a_id = cast(UUID, row[1])
+                ex_shift_id = cast(UUID, row[2])
+                cg_id = cast(UUID, row[3])
+                c_id = cast(UUID | None, row[4])
+                a_status = str(row[5])
+                a_start = cast(datetime, row[6])
+                a_end = cast(datetime, row[7])
+                s_reg = str(row[8])
+                adjacent_by_shift_cg[(t_shift_id, cg_id)].append(
+                    ExistingAssignmentSpan(
+                        assignment_id=a_id,
+                        shift_id=ex_shift_id,
+                        client_id=c_id,
+                        status=a_status,
+                        start_at=a_start,
+                        end_at=a_end,
+                        service_region=s_reg,
+                    )
+                )
+
         # Continuity visits: strictly confirmed/completed shifts ending at/before target start_at
         target_client_ids = {ctx.client_id for ctx in shift_contexts.values()}
         max_shift_start = max(ctx.start_at for ctx in shift_contexts.values())
@@ -373,6 +521,7 @@ class CandidateRetrievalEngine:
                     client_continuity_visits={ctx.client_id: shift_continuity}
                     if shift_continuity > 0
                     else {},
+                    adjacent_assignments=list(adjacent_by_shift_cg.get((ctx.shift_id, cg.id), [])),
                 )
 
                 if include_all_for_audit:

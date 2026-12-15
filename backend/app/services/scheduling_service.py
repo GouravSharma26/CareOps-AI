@@ -22,14 +22,13 @@ from app.domain.scheduling import (
     ShiftComplianceSummary,
     ShiftOptimizationOutcome,
     ShiftSchedulingContext,
+    SkillRequirementSpec,
     SolverMode,
     SolverWeights,
-)
-from app.domain.scheduling.types import (
     compute_credential_policy_hash,
+    compute_scheduling_policy_fingerprint,
     resolve_shift_credential_specs,
 )
-from app.models.agency import Agency
 from app.models.scheduling import SchedulingRecommendation, ShiftCredentialRequirement
 from app.models.shift import Shift, ShiftAssignment
 from app.repositories.scheduling_repository import SchedulingRepository
@@ -171,7 +170,8 @@ class SchedulingService:
         plan = _run_solver(solver_mode=solver_mode, problems=[problem], weights=self._weights)
         outcome = plan.shift_outcomes[shift.shift_id]
         total_runtime_ms = (perf_counter() - t0) * 1000.0
-        policy_hash = compute_credential_policy_hash(shift.credential_requirements)
+        cred_hash = compute_credential_policy_hash(shift.credential_requirements)
+        policy_fp = _fingerprint_shift(shift)
 
         if not persist:
             return self._build_transient_recommendation(
@@ -181,7 +181,8 @@ class SchedulingService:
                 outcome=outcome,
                 plan=plan,
                 batch_run_id=None,
-                policy_hash=policy_hash,
+                cred_hash=cred_hash,
+                policy_fingerprint=policy_fp,
                 runtime_ms=total_runtime_ms,
                 actor_id=actor_id,
             )
@@ -195,7 +196,8 @@ class SchedulingService:
             self._verify_shifts_fresh_under_lock(
                 agency_id=agency_id,
                 shifts=[shift],
-                expected_policy_hashes={shift.shift_id: policy_hash},
+                expected_cred_hashes={shift.shift_id: cred_hash},
+                expected_fingerprints={shift.shift_id: policy_fp},
             )
             row = self._persist_single_recommendation(
                 agency_id=agency_id,
@@ -204,7 +206,8 @@ class SchedulingService:
                 outcome=outcome,
                 plan=plan,
                 batch_run_id=None,
-                policy_hash=policy_hash,
+                cred_hash=cred_hash,
+                policy_fingerprint=policy_fp,
                 runtime_ms=total_runtime_ms,
                 actor_id=actor_id,
             )
@@ -244,6 +247,8 @@ class SchedulingService:
                 runtime_ms=empty_plan.runtime_ms,
                 total_required_slots=0,
                 total_filled_slots=0,
+                pass1_termination_status=empty_plan.pass1_termination_status,
+                pass2_termination_status=empty_plan.pass2_termination_status,
                 objective_breakdown=ObjectiveBreakdownRead(
                     **asdict(empty_plan.objective_breakdown)
                 ),
@@ -257,7 +262,8 @@ class SchedulingService:
         )
         problems: list[SchedulingProblemInput] = []
         summaries: dict[UUID, ShiftComplianceSummary] = {}
-        policy_hashes: dict[UUID, str] = {}
+        cred_hashes: dict[UUID, str] = {}
+        policy_fps: dict[UUID, str] = {}
 
         for sid in target_ids:
             batch = retrieved_map[sid]
@@ -273,7 +279,8 @@ class SchedulingService:
                 candidates=batch.retrieved_candidates,
             )
             summaries[sid] = summary
-            policy_hashes[sid] = compute_credential_policy_hash(batch.shift.credential_requirements)
+            cred_hashes[sid] = compute_credential_policy_hash(batch.shift.credential_requirements)
+            policy_fps[sid] = _fingerprint_shift(batch.shift)
             problems.append(
                 SchedulingProblemInput(
                     shift=batch.shift,
@@ -294,7 +301,8 @@ class SchedulingService:
                 self._verify_shifts_fresh_under_lock(
                     agency_id=agency_id,
                     shifts=[p.shift for p in problems],
-                    expected_policy_hashes=policy_hashes,
+                    expected_cred_hashes=cred_hashes,
+                    expected_fingerprints=policy_fps,
                 )
                 for prob in problems:
                     sid = prob.shift.shift_id
@@ -305,7 +313,8 @@ class SchedulingService:
                         outcome=plan.shift_outcomes[sid],
                         plan=plan,
                         batch_run_id=batch_run_id,
-                        policy_hash=policy_hashes[sid],
+                        cred_hash=cred_hashes[sid],
+                        policy_fingerprint=policy_fps[sid],
                         runtime_ms=plan.runtime_ms,
                         actor_id=actor_id,
                     )
@@ -354,6 +363,8 @@ class SchedulingService:
             runtime_ms=plan.runtime_ms,
             total_required_slots=plan.total_required_slots,
             total_filled_slots=plan.total_filled_slots,
+            pass1_termination_status=plan.pass1_termination_status,
+            pass2_termination_status=plan.pass2_termination_status,
             objective_breakdown=ObjectiveBreakdownRead(**asdict(plan.objective_breakdown)),
             shifts=shift_reads,
         )
@@ -379,16 +390,17 @@ class SchedulingService:
         *,
         agency_id: UUID,
         shifts: list[ShiftSchedulingContext],
-        expected_policy_hashes: dict[UUID, str],
+        expected_cred_hashes: dict[UUID, str],
+        expected_fingerprints: dict[UUID, str],
     ) -> None:
-        """Lock shifts in deterministic UUID order and reject stale shift versions/policies."""
+        """Lock Agency (`FOR SHARE`) then Shifts (`FOR UPDATE`) and reject stale state/policies."""
+        agency = self._repo.lock_agency_for_share(agency_id=agency_id)
+        if agency is None:
+            raise NotFoundError("Agency not found")
+
         shift_ids = [s.shift_id for s in shifts]
         locked_rows = self._repo.lock_shifts_for_update(agency_id=agency_id, shift_ids=shift_ids)
         locked_by_id: dict[UUID, Shift] = {row.id: row for row in locked_rows}
-
-        agency = self._session.get(Agency, agency_id)
-        if agency is None:
-            raise NotFoundError("Agency not found")
 
         for shift in shifts:
             live_shift = locked_by_id.get(shift.shift_id)
@@ -424,15 +436,40 @@ class SchedulingService:
             live_creds = self._repo.list_credential_requirements(
                 agency_id=agency_id, shift_id=shift.shift_id
             )
-            live_specs = resolve_shift_credential_specs(
+            live_cred_specs = resolve_shift_credential_specs(
                 agency_settings=agency.settings_json,
                 explicit_requirements=[(cr.credential_type, cr.is_mandatory) for cr in live_creds],
             )
-            live_hash = compute_credential_policy_hash(live_specs)
-            if live_hash != expected_policy_hashes[shift.shift_id]:
+            live_cred_hash = compute_credential_policy_hash(live_cred_specs)
+            if live_cred_hash != expected_cred_hashes[shift.shift_id]:
                 raise ConflictError(
                     f"Credential policy on shift {shift.external_ref} changed concurrently; "
                     "re-run recommendation generation"
+                )
+
+            live_skill_rows = self._repo.list_skill_requirements(
+                agency_id=agency_id, shift_id=shift.shift_id
+            )
+            live_skill_specs = [
+                SkillRequirementSpec(
+                    skill_id=sr.skill_id,
+                    skill_code="",
+                    skill_name="",
+                    minimum_proficiency=sr.minimum_proficiency,
+                    is_mandatory=sr.is_mandatory,
+                )
+                for sr in live_skill_rows
+            ]
+            live_fp = compute_scheduling_policy_fingerprint(
+                agency_timezone=agency.timezone,
+                agency_settings=agency.settings_json,
+                credential_requirements=live_cred_specs,
+                skill_requirements=live_skill_specs,
+            )
+            if live_fp != expected_fingerprints[shift.shift_id]:
+                raise ConflictError(
+                    f"Scheduling policy on agency or shift {shift.external_ref} changed "
+                    "concurrently; re-run recommendation generation"
                 )
 
     def _build_payloads(
@@ -506,7 +543,8 @@ class SchedulingService:
         outcome: ShiftOptimizationOutcome,
         plan: OptimizationPlan,
         batch_run_id: UUID | None,
-        policy_hash: str,
+        cred_hash: str,
+        policy_fingerprint: str,
         runtime_ms: float,
         actor_id: str,
     ) -> SchedulingRecommendationRead:
@@ -527,7 +565,8 @@ class SchedulingService:
             coverage_outcome=plan.coverage_outcome,
             status=outcome.status,
             shift_version_snapshot=shift.shift_version,
-            credential_policy_hash=policy_hash,
+            credential_policy_hash=cred_hash,
+            scheduling_policy_fingerprint=policy_fingerprint,
             required_slots=outcome.required_slots,
             filled_slots=outcome.filled_slots,
             objective_value=plan.objective_breakdown.total_objective,
@@ -550,7 +589,8 @@ class SchedulingService:
         outcome: ShiftOptimizationOutcome,
         plan: OptimizationPlan,
         batch_run_id: UUID | None,
-        policy_hash: str,
+        cred_hash: str,
+        policy_fingerprint: str,
         runtime_ms: float,
         actor_id: str,
     ) -> SchedulingRecommendation:
@@ -573,7 +613,8 @@ class SchedulingService:
                 coverage_outcome=plan.coverage_outcome,
                 status=outcome.status,
                 shift_version_snapshot=shift.shift_version,
-                credential_policy_hash=policy_hash,
+                credential_policy_hash=cred_hash,
+                scheduling_policy_fingerprint=policy_fingerprint,
                 required_slots=outcome.required_slots,
                 filled_slots=outcome.filled_slots,
                 objective_value=plan.objective_breakdown.total_objective,
@@ -589,6 +630,15 @@ class SchedulingService:
             raise ConflictError(
                 f"Concurrent active recommendation conflict for shift {shift.external_ref}"
             ) from exc
+
+
+def _fingerprint_shift(shift: ShiftSchedulingContext) -> str:
+    return compute_scheduling_policy_fingerprint(
+        agency_timezone=shift.agency_timezone,
+        agency_settings=shift.agency_settings,
+        credential_requirements=shift.credential_requirements,
+        skill_requirements=shift.skill_requirements,
+    )
 
 
 def _run_solver(

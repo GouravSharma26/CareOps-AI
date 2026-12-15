@@ -62,6 +62,7 @@ class CaregiverCandidateSnapshot:
     availability_windows: list[dict[str, Any]]
     existing_assignments: list[ExistingAssignmentSpan]
     client_continuity_visits: dict[UUID, int]
+    adjacent_assignments: list[ExistingAssignmentSpan] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -185,5 +186,43 @@ def compute_credential_policy_hash(specs: list[CredentialRequirementSpec]) -> st
         {"credential_type": s.credential_type.strip(), "is_mandatory": bool(s.is_mandatory)}
         for s in sorted(specs, key=lambda x: (x.credential_type.strip(), not x.is_mandatory))
     ]
+    encoded = json.dumps(canonical, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def compute_scheduling_policy_fingerprint(
+    *,
+    agency_timezone: str,
+    agency_settings: dict[str, Any] | None,
+    credential_requirements: list[CredentialRequirementSpec],
+    skill_requirements: list[SkillRequirementSpec],
+) -> str:
+    """Compute canonical SHA-256 fingerprint of all scheduling policy inputs."""
+    import hashlib
+    import json
+
+    settings_norm = dict(agency_settings or {})
+    canonical = {
+        "agency_timezone": agency_timezone.strip(),
+        "agency_settings": settings_norm,
+        "credential_requirements": [
+            {"credential_type": c.credential_type.strip(), "is_mandatory": bool(c.is_mandatory)}
+            for c in sorted(
+                credential_requirements,
+                key=lambda x: (x.credential_type.strip(), not x.is_mandatory),
+            )
+        ],
+        "skill_requirements": [
+            {
+                "skill_id": str(s.skill_id),
+                "minimum_proficiency": int(s.minimum_proficiency),
+                "is_mandatory": bool(s.is_mandatory),
+            }
+            for s in sorted(
+                skill_requirements,
+                key=lambda x: (str(x.skill_id), int(x.minimum_proficiency), not x.is_mandatory),
+            )
+        ],
+    }
     encoded = json.dumps(canonical, separators=(",", ":"), sort_keys=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()

@@ -5,8 +5,9 @@ from uuid import UUID
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
+from app.models.agency import Agency
 from app.models.scheduling import SchedulingRecommendation, ShiftCredentialRequirement
-from app.models.shift import Shift
+from app.models.shift import Shift, ShiftRequirement
 
 
 class SchedulingRepository:
@@ -14,6 +15,16 @@ class SchedulingRepository:
 
     def __init__(self, session: Session) -> None:
         self._session = session
+
+    def lock_agency_for_share(self, *, agency_id: UUID) -> Agency | None:
+        """Acquire shared PostgreSQL lock on Agency row to synchronize policy edits."""
+        stmt = select(Agency).where(Agency.id == agency_id).with_for_update(read=True)
+        return self._session.scalar(stmt)
+
+    def lock_agency_for_update(self, *, agency_id: UUID) -> Agency | None:
+        """Acquire exclusive PostgreSQL row lock on Agency before mutating scheduling policy."""
+        stmt = select(Agency).where(Agency.id == agency_id).with_for_update()
+        return self._session.scalar(stmt)
 
     def lock_shifts_for_update(self, *, agency_id: UUID, shift_ids: list[UUID]) -> list[Shift]:
         """Acquire deterministic `FOR UPDATE` row locks on shifts to serialize persistence."""
@@ -61,6 +72,18 @@ class SchedulingRepository:
         )
         return list(self._session.scalars(stmt))
 
+    def list_skill_requirements(self, *, agency_id: UUID, shift_id: UUID) -> list[ShiftRequirement]:
+        """List explicit skill requirements for an agency-scoped shift."""
+        stmt = (
+            select(ShiftRequirement)
+            .where(
+                ShiftRequirement.agency_id == agency_id,
+                ShiftRequirement.shift_id == shift_id,
+            )
+            .order_by(ShiftRequirement.skill_id.asc())
+        )
+        return list(self._session.scalars(stmt))
+
     def list_open_shift_ids(self, *, agency_id: UUID) -> list[UUID]:
         """Return shift IDs needing recovery coverage within `agency_id`."""
         stmt = (
@@ -90,6 +113,22 @@ class SchedulingRepository:
         self._session.flush()
         return int(result.rowcount or 0)  # type: ignore[attr-defined]
 
+    def supersede_active_recommendations_for_agency(self, *, agency_id: UUID) -> int:
+        """Mark all unreviewed agency recommendations superseded after agency-wide policy edit."""
+        stmt = (
+            update(SchedulingRecommendation)
+            .where(
+                SchedulingRecommendation.agency_id == agency_id,
+                SchedulingRecommendation.status.in_(
+                    ("proposed", "partial", "uncovered", "infeasible")
+                ),
+            )
+            .values(status="superseded")
+        )
+        result = self._session.execute(stmt)
+        self._session.flush()
+        return int(result.rowcount or 0)  # type: ignore[attr-defined]
+
     def create_recommendation(
         self,
         *,
@@ -102,6 +141,7 @@ class SchedulingRepository:
         status: str,
         shift_version_snapshot: int,
         credential_policy_hash: str,
+        scheduling_policy_fingerprint: str,
         required_slots: int,
         filled_slots: int,
         objective_value: int | None,
@@ -124,6 +164,7 @@ class SchedulingRepository:
             status=status,
             shift_version_snapshot=shift_version_snapshot,
             credential_policy_hash=credential_policy_hash,
+            scheduling_policy_fingerprint=scheduling_policy_fingerprint,
             required_slots=required_slots,
             filled_slots=filled_slots,
             objective_value=objective_value,

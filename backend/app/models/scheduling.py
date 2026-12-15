@@ -125,6 +125,9 @@ class SchedulingRecommendation(UUIDPrimaryKeyMixin, Base):
     credential_policy_hash: Mapped[str] = mapped_column(
         String(64), nullable=False, default="", server_default=""
     )
+    scheduling_policy_fingerprint: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="", server_default=""
+    )
     required_slots: Mapped[int] = mapped_column(Integer, nullable=False)
     filled_slots: Mapped[int] = mapped_column(Integer, nullable=False)
     objective_value: Mapped[int | None] = mapped_column(BigInteger, nullable=True)

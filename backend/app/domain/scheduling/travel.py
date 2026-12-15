@@ -265,3 +265,76 @@ def are_batch_shifts_sequentially_compatible(
         first_client_id=client_b,
         second_client_id=client_a,
     ).feasible
+
+
+def is_shift_insertable_in_sequence(
+    *,
+    existing_shifts: list[Any],
+    candidate_shift: Any,
+) -> bool:
+    """Check non-overlap and consecutive predecessor/successor travel for a sequence."""
+    for prior in existing_shifts:
+        if prior.end_at > candidate_shift.start_at and prior.start_at < candidate_shift.end_at:
+            return False
+
+    ordered = sorted(
+        [*existing_shifts, candidate_shift],
+        key=lambda s: (s.start_at, s.end_at, str(s.shift_id)),
+    )
+    idx = next(i for i, item in enumerate(ordered) if item.shift_id == candidate_shift.shift_id)
+
+    if idx > 0:
+        prev_shift = ordered[idx - 1]
+        if not evaluate_sequential_transfer(
+            first_end_at=prev_shift.end_at,
+            first_region=prev_shift.service_region,
+            second_start_at=candidate_shift.start_at,
+            second_region=candidate_shift.service_region,
+            agency_settings=candidate_shift.agency_settings,
+            first_client_id=prev_shift.client_id,
+            second_client_id=candidate_shift.client_id,
+        ).feasible:
+            return False
+
+    if idx + 1 < len(ordered):
+        next_shift = ordered[idx + 1]
+        if not evaluate_sequential_transfer(
+            first_end_at=candidate_shift.end_at,
+            first_region=candidate_shift.service_region,
+            second_start_at=next_shift.start_at,
+            second_region=next_shift.service_region,
+            agency_settings=candidate_shift.agency_settings,
+            first_client_id=candidate_shift.client_id,
+            second_client_id=next_shift.client_id,
+        ).feasible:
+            return False
+
+    return True
+
+
+def count_consecutive_sequence_violations(*, selected_shifts: list[Any]) -> int:
+    """Count overlap or consecutive travel violations along a caregiver's chronological chain."""
+    if len(selected_shifts) <= 1:
+        return 0
+    ordered = sorted(
+        selected_shifts,
+        key=lambda s: (s.start_at, s.end_at, str(s.shift_id)),
+    )
+    violations = 0
+    for i in range(len(ordered) - 1):
+        curr = ordered[i]
+        nxt = ordered[i + 1]
+        if curr.end_at > nxt.start_at:
+            violations += 1
+            continue
+        if not evaluate_sequential_transfer(
+            first_end_at=curr.end_at,
+            first_region=curr.service_region,
+            second_start_at=nxt.start_at,
+            second_region=nxt.service_region,
+            agency_settings=curr.agency_settings,
+            first_client_id=curr.client_id,
+            second_client_id=nxt.client_id,
+        ).feasible:
+            violations += 1
+    return violations

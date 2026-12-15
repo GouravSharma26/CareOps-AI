@@ -566,10 +566,11 @@ class DeterministicComplianceEngine:
         shift: ShiftSchedulingContext,
         candidate: CaregiverCandidateSnapshot,
     ) -> RuleCheckResult:
+        merged_by_id = {span.assignment_id: span for span in candidate.existing_assignments}
+        for adj in candidate.adjacent_assignments:
+            merged_by_id[adj.assignment_id] = adj
         active_spans = [
-            span
-            for span in candidate.existing_assignments
-            if span.status in ("confirmed", "completed")
+            span for span in merged_by_id.values() if span.status in ("confirmed", "completed")
         ]
         prior_spans = [span for span in active_spans if span.end_at <= shift.start_at]
         next_spans = [span for span in active_spans if span.start_at >= shift.end_at]

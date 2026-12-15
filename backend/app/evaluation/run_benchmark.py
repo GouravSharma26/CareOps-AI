@@ -9,6 +9,7 @@ from app.evaluation.multi_seed_suite import run_multi_seed_evaluation_suite
 from app.evaluation.scheduling_benchmark import (
     benchmark_synthetic_profile,
     build_contention_stress_problems,
+    build_multi_stop_travel_stress_problems,
     run_paired_benchmark,
 )
 
@@ -43,6 +44,14 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
         )
         report["stress_benchmark"] = stress_result.model_dump(mode="json")
+        multi_stop = build_multi_stop_travel_stress_problems()
+        multi_stop_res = run_paired_benchmark(
+            problems=multi_stop,
+            dataset_name="multi-stop-travel-stress-v1",
+            profile="multi_stop_stress",
+            seed=args.seed,
+        )
+        report["multi_stop_travel_benchmark"] = multi_stop_res.model_dump(mode="json")
 
     if args.multi_seed > 0:
         suite = run_multi_seed_evaluation_suite(num_seeds=args.multi_seed, base_seed=1)

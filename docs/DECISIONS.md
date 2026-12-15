@@ -137,4 +137,15 @@ Record significant decisions here. Each ADR should include: context, options, de
 **Status:** Accepted (Milestone 3.1)
 **Date:** 2026-12-15
 
+## ADR-017 — Milestone 3.2 Final Scheduling Correctness (Cross-Week Neighbor Retrieval, Consecutive Arcs, Full Policy Fingerprint, & Two-Pass Lexicographic CP-SAT)
+**Context:** Independent review of Milestone 3.1 (`22e2ab0`) identified four remaining mathematical and freshness correctness issues: shared weekly-bound SQL queries clipped Sunday/next-Monday sequential transfers, pairwise batch travel checks over-constrained multi-stop routes (`A->B->C` with unmapped direct `A->C`), `credential_policy_hash` omitted agency travel/overtime/skill settings, and finite uncovered weights alone cannot unconditionally prevent huge soft bonuses from trading off coverage.
+**Options:**
+1. Expand weekly SQL query windows and tune large uncovered weights.
+2. Add a dedicated `ROW_NUMBER()` PostgreSQL CTE retrieving each candidate's exact nearest prior (`<= target_start`) and following (`>= target_end`) assignments into `adjacent_assignments` while preserving strict calendar-week weekly-hour bounds; replace pairwise batch travel exclusions with exact chronological consecutive-arc inequalities ($x_{i,g} + x_{j,g} - \sum_{m \in M_{i,j}} x_{m,g} \le 1$) + matching Greedy/Benchmark predecessor/successor chain checks; add canonical `scheduling_policy_fingerprint` (`0007`) locked against `Agency FOR SHARE -> Shift FOR UPDATE` with automatic proposal superseding on `PATCH /agencies/me`; and run two-pass lexicographic CP-SAT (Pass 1 weighted coverage -> Pass 2 soft optimization under fixed coverage ceiling).
+**Decision:** Implement Option 2 cleanly on top of Milestone 3.1 without modifying `0001`–`0006` or Neon.
+**Rationale:** Prevents out-of-week travel blind spots without distorting weekly hours, enables valid multi-stop caregiver itineraries while rejecting true direct infeasibility, closes agency-settings staleness races, and mathematically guarantees maximum urgency-weighted coverage prior to soft trade-offs.
+**Consequences:** Future Milestone 6 approval transactions remain mandatory revalidation gates (caregiver status, credentials, skills, availability, and live schedule must still be rechecked under row locks prior to committing `ShiftAssignment`).
+**Status:** Accepted (Milestone 3.2)
+**Date:** 2026-12-15
+
 Add future ADRs; do not silently change these decisions.

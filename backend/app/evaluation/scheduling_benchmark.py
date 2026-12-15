@@ -22,8 +22,8 @@ from app.domain.scheduling import (
     ShiftSchedulingContext,
     SkillRequirementSpec,
     SolverWeights,
-    are_batch_shifts_sequentially_compatible,
     compute_existing_minutes_by_week,
+    count_consecutive_sequence_violations,
     split_interval_by_agency_weeks,
 )
 from app.domain.scheduling.compliance import _resolve_soft_overtime_threshold
@@ -484,6 +484,154 @@ def build_contention_stress_problems() -> list[SchedulingProblemInput]:
     ]
 
 
+def build_multi_stop_travel_stress_problems() -> list[SchedulingProblemInput]:
+    """Construct a 3-stop sequential chain where A->B->C is feasible but A->C is unknown."""
+    anchor = datetime(2026, 12, 22, 13, 0, tzinfo=UTC)
+    agency_id = uuid5(UUID("00000000-0000-0000-0000-000000000002"), "multi-stop-agency")
+    skill_id = uuid5(agency_id, "ADL_SUPPORT")
+    settings: dict[str, Any] = {
+        "region_distances": {
+            "HubA->HubB": {"distance_km": 6, "travel_minutes": 15},
+            "HubB->HubC": {"distance_km": 8, "travel_minutes": 20},
+        },
+        "directional_travel_only": True,
+        "fail_closed_unknown_travel": True,
+    }
+    cg_id = uuid5(agency_id, "cg-chain")
+    cg = CaregiverCandidateSnapshot(
+        caregiver_id=cg_id,
+        agency_id=agency_id,
+        synthetic_code="CG-CHAIN-01",
+        display_name="Chain Caregiver",
+        status="active",
+        home_region="HubB",
+        max_weekly_minutes=2400,
+        skills_by_id={skill_id: 4},
+        verified_skills_by_id={skill_id: True},
+        credentials_by_type={
+            "CPR_FIRST_AID": [
+                {
+                    "id": uuid5(agency_id, "chain-cpr"),
+                    "credential_type": "CPR_FIRST_AID",
+                    "status": "valid",
+                    "issued_at": anchor - timedelta(days=30),
+                    "expires_at": anchor + timedelta(days=180),
+                    "invalidated_at": None,
+                }
+            ],
+            "BACKGROUND_CHECK": [
+                {
+                    "id": uuid5(agency_id, "chain-bg"),
+                    "credential_type": "BACKGROUND_CHECK",
+                    "status": "valid",
+                    "issued_at": anchor - timedelta(days=30),
+                    "expires_at": anchor + timedelta(days=180),
+                    "invalidated_at": None,
+                }
+            ],
+        },
+        availability_windows=[
+            {
+                "id": uuid5(agency_id, "chain-avail"),
+                "start_at": anchor,
+                "end_at": anchor + timedelta(hours=10),
+                "availability_status": "available",
+            }
+        ],
+        existing_assignments=[],
+        client_continuity_visits={},
+    )
+    # Note cg home_region="HubB": give cg reachability edges to HubA, HubB, HubC as well:
+    settings["region_distances"]["HubB->HubA"] = {"distance_km": 6, "travel_minutes": 15}
+    settings["region_distances"]["HubB->HubB"] = {"distance_km": 2, "travel_minutes": 5}
+    # Intentionally omit HubA->HubC so direct A->C is unknown (must go A->B->C)
+
+    shifts = [
+        ShiftSchedulingContext(
+            shift_id=uuid5(agency_id, "stop-a"),
+            agency_id=agency_id,
+            agency_timezone="America/New_York",
+            agency_settings=settings,
+            client_id=uuid5(agency_id, "c-a"),
+            external_ref="SH-CHAIN-A",
+            start_at=anchor,
+            end_at=anchor + timedelta(hours=2),
+            duration_minutes=120,
+            service_region="HubA",
+            status="uncovered",
+            urgency="medium",
+            required_staff_count=1,
+            confirmed_staff_count=0,
+            remaining_slots=1,
+            shift_version=1,
+            skill_requirements=[SkillRequirementSpec(skill_id, "ADL_SUPPORT", "ADL", 2, True)],
+            credential_requirements=[
+                CredentialRequirementSpec("CPR_FIRST_AID", True),
+                CredentialRequirementSpec("BACKGROUND_CHECK", True),
+            ],
+            active_assignment_caregiver_ids=frozenset(),
+        ),
+        ShiftSchedulingContext(
+            shift_id=uuid5(agency_id, "stop-b"),
+            agency_id=agency_id,
+            agency_timezone="America/New_York",
+            agency_settings=settings,
+            client_id=uuid5(agency_id, "c-b"),
+            external_ref="SH-CHAIN-B",
+            start_at=anchor + timedelta(hours=2, minutes=30),
+            end_at=anchor + timedelta(hours=4, minutes=30),
+            duration_minutes=120,
+            service_region="HubB",
+            status="uncovered",
+            urgency="medium",
+            required_staff_count=1,
+            confirmed_staff_count=0,
+            remaining_slots=1,
+            shift_version=1,
+            skill_requirements=[SkillRequirementSpec(skill_id, "ADL_SUPPORT", "ADL", 2, True)],
+            credential_requirements=[
+                CredentialRequirementSpec("CPR_FIRST_AID", True),
+                CredentialRequirementSpec("BACKGROUND_CHECK", True),
+            ],
+            active_assignment_caregiver_ids=frozenset(),
+        ),
+        ShiftSchedulingContext(
+            shift_id=uuid5(agency_id, "stop-c"),
+            agency_id=agency_id,
+            agency_timezone="America/New_York",
+            agency_settings=settings,
+            client_id=uuid5(agency_id, "c-c"),
+            external_ref="SH-CHAIN-C",
+            start_at=anchor + timedelta(hours=5),
+            end_at=anchor + timedelta(hours=7),
+            duration_minutes=120,
+            service_region="HubC",
+            status="uncovered",
+            urgency="medium",
+            required_staff_count=1,
+            confirmed_staff_count=0,
+            remaining_slots=1,
+            shift_version=1,
+            skill_requirements=[SkillRequirementSpec(skill_id, "ADL_SUPPORT", "ADL", 2, True)],
+            credential_requirements=[
+                CredentialRequirementSpec("CPR_FIRST_AID", True),
+                CredentialRequirementSpec("BACKGROUND_CHECK", True),
+            ],
+            active_assignment_caregiver_ids=frozenset(),
+        ),
+    ]
+    comp = DeterministicComplianceEngine()
+    snaps = {cg_id: cg}
+    return [
+        SchedulingProblemInput(
+            shift=s,
+            snapshots_by_caregiver=snaps,
+            compliance=comp.evaluate_shift(shift=s, candidates=[cg]),
+        )
+        for s in shifts
+    ]
+
+
 def evaluate_plan_metrics(
     *,
     plan: OptimizationPlan,
@@ -540,21 +688,6 @@ def evaluate_plan_metrics(
             cand_res = cand_by_id.get(alloc.caregiver_id)
             if cand_res is None or not cand_res.eligible:
                 compliance_violations += 1
-            if any(
-                not are_batch_shifts_sequentially_compatible(
-                    start_a=prior.start_at,
-                    end_a=prior.end_at,
-                    region_a=prior.service_region,
-                    start_b=shift.start_at,
-                    end_b=shift.end_at,
-                    region_b=shift.service_region,
-                    agency_settings=shift.agency_settings,
-                    client_a=prior.client_id,
-                    client_b=shift.client_id,
-                )
-                for prior in assigned_shifts[alloc.caregiver_id]
-            ):
-                compliance_violations += 1
             assigned_shifts[alloc.caregiver_id].append(shift)
 
             exceeded_any_week = False
@@ -572,6 +705,9 @@ def evaluate_plan_metrics(
             total_continuity += alloc.continuity_visits
             if alloc.preference_score > 0:
                 preferred_matches += 1
+
+    for cg_selected in assigned_shifts.values():
+        compliance_violations += count_consecutive_sequence_violations(selected_shifts=cg_selected)
 
     total_soft_ot = sum(max(0, tot - th) for tot, _cap, th in cg_week_totals.values())
     util_bps = [

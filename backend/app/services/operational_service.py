@@ -21,6 +21,7 @@ from app.repositories.agency_repository import AgencyRepository
 from app.repositories.caregiver_repository import CaregiverRepository
 from app.repositories.client_repository import ClientRepository
 from app.repositories.event_repository import EventRepository
+from app.repositories.scheduling_repository import SchedulingRepository
 from app.repositories.shift_repository import ShiftRepository
 from app.schemas.agency import AgencyUpdate
 from app.schemas.availability import AvailabilityCreate, AvailabilityStatus
@@ -56,7 +57,12 @@ class OperationalService:
 
     def update_my_agency(self, agency_id: UUID, payload: AgencyUpdate) -> Agency:
         """Update allowed settings on the authenticated user's agency."""
-        agency = self.get_my_agency(agency_id)
+        sched_repo = SchedulingRepository(self._session)
+        agency = sched_repo.lock_agency_for_update(agency_id=agency_id)
+        if agency is None:
+            raise NotFoundError("Agency not found")
+        prev_tz = agency.timezone
+        prev_settings = dict(agency.settings_json or {})
         self._agencies.update(
             agency,
             name=payload.name,
@@ -64,6 +70,8 @@ class OperationalService:
             status=payload.status,
             settings_json=payload.settings_json,
         )
+        if agency.timezone != prev_tz or dict(agency.settings_json or {}) != prev_settings:
+            sched_repo.supersede_active_recommendations_for_agency(agency_id=agency_id)
         self._commit_or_conflict("Agency update conflicts with existing data")
         self._session.refresh(agency)
         return agency
@@ -469,6 +477,9 @@ class OperationalService:
         if skill is None:
             raise NotFoundError("Skill not found")
         req = self._shifts.add_requirement(payload)
+        SchedulingRepository(self._session).supersede_active_recommendations(
+            agency_id=payload.agency_id, shift_id=payload.shift_id
+        )
         self._commit_or_conflict("Skill requirement already exists on this shift")
         self._session.refresh(req)
         return req

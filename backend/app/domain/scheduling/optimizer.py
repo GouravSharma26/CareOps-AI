@@ -1,5 +1,6 @@
-"""Google OR-Tools CP-SAT scheduling optimizer and shared plan contracts."""
+"""Google OR-Tools CP-SAT two-pass lexicographic optimizer & consecutive-arc travel model."""
 
+from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from time import perf_counter
@@ -9,7 +10,7 @@ from uuid import UUID
 from ortools.sat.python import cp_model
 
 from app.domain.scheduling.compliance import _resolve_soft_overtime_threshold
-from app.domain.scheduling.travel import are_batch_shifts_sequentially_compatible
+from app.domain.scheduling.travel import evaluate_sequential_transfer
 from app.domain.scheduling.types import (
     CandidateComplianceResult,
     CaregiverCandidateSnapshot,
@@ -121,7 +122,7 @@ class ShiftOptimizationOutcome:
 
 @dataclass(frozen=True)
 class OptimizationPlan:
-    """Complete solver output with separated solver termination & coverage outcome."""
+    """Complete solver output with separated termination statuses & coverage outcome."""
 
     solver_mode: SolverMode
     solver_termination_status: SolverTerminationStatus
@@ -132,6 +133,8 @@ class OptimizationPlan:
     total_filled_slots: int
     objective_breakdown: ObjectiveBreakdown
     shift_outcomes: dict[UUID, ShiftOptimizationOutcome] = field(default_factory=dict)
+    pass1_termination_status: SolverTerminationStatus | None = None
+    pass2_termination_status: SolverTerminationStatus | None = None
 
 
 @dataclass(frozen=True)
@@ -157,19 +160,21 @@ def _default_cp_solve(
 
 
 class CPSATScheduler:
-    """Exact deterministic multi-shift optimizer using Google OR-Tools CP-SAT."""
+    """Two-pass lexicographic OR-Tools CP-SAT optimizer with consecutive-arc travel."""
 
     def __init__(
         self,
         weights: SolverWeights | None = None,
         *,
         solve_fn: SolverHook | None = None,
+        pass2_solve_fn: SolverHook | None = None,
     ) -> None:
         self._weights = weights or SolverWeights()
         self._solve_fn = solve_fn or _default_cp_solve
+        self._pass2_solve_fn = pass2_solve_fn or self._solve_fn
 
     def solve(self, problems: list[SchedulingProblemInput]) -> OptimizationPlan:
-        """Solve single-shift or joint multi-shift recovery optimization."""
+        """Execute Pass 1 (coverage maximization) then Pass 2 (soft cost minimization)."""
         t0 = perf_counter()
         if not problems:
             return OptimizationPlan(
@@ -182,6 +187,8 @@ class CPSATScheduler:
                 total_filled_slots=0,
                 objective_breakdown=ObjectiveBreakdown(0, 0, 0, 0, 0, 0, 0, 0, 0),
                 shift_outcomes={},
+                pass1_termination_status="OPTIMAL",
+                pass2_termination_status="OPTIMAL",
             )
 
         w = self._weights
@@ -194,6 +201,8 @@ class CPSATScheduler:
                 runtime_ms=runtime_ms,
                 weights=w,
                 diagnostic="Solver max_time_seconds must be positive (MODEL_INVALID).",
+                pass1_status="MODEL_INVALID",
+                pass2_status=None,
             )
 
         model = cp_model.CpModel()
@@ -206,7 +215,9 @@ class CPSATScheduler:
             tuple[UUID, str],
             tuple[int, int, int, list[tuple[UUID, int]]],
         ] = {}
-        eligible_by_shift: dict[UUID, list[CandidateComplianceResult]] = {}
+        cg_candidate_shifts: dict[UUID, list[tuple[ShiftSchedulingContext, cp_model.IntVar]]] = (
+            defaultdict(list)
+        )
 
         for s_idx, prob in enumerate(problems):
             shift = prob.shift
@@ -218,11 +229,12 @@ class CPSATScheduler:
                     problems=problems,
                     runtime_ms=runtime_ms,
                     weights=w,
-                    diagnostic=f"Invalid shift bounds for {shift.external_ref} (MODEL_INVALID).",
+                    diagnostic=(f"Invalid shift bounds for {shift.external_ref} (MODEL_INVALID)."),
+                    pass1_status="MODEL_INVALID",
+                    pass2_status=None,
                 )
 
             eligible = [c for c in prob.compliance.candidates if c.eligible]
-            eligible_by_shift[shift.shift_id] = eligible
 
             u_var = model.new_int_var(0, shift.remaining_slots, f"uncovered_{s_idx}")
             u_vars[shift.shift_id] = u_var
@@ -239,6 +251,7 @@ class CPSATScheduler:
                 x_vars[(shift.shift_id, cand.caregiver_id)] = var
                 comp_lookup[(shift.shift_id, cand.caregiver_id)] = cand
                 shift_vars.append(var)
+                cg_candidate_shifts[cand.caregiver_id].append((shift, var))
 
                 snap = prob.snapshots_by_caregiver[cand.caregiver_id]
                 soft_thresh = _resolve_soft_overtime_threshold(shift, snap)
@@ -260,27 +273,44 @@ class CPSATScheduler:
             # Hard constraint 1: Demand & uncovered slack balance
             model.add(sum(shift_vars) + u_var == shift.remaining_slots)
 
-        # Hard constraint 2: Batch interval non-overlap & directional sequential travel feasibility
-        for i in range(len(problems)):
-            s1 = problems[i].shift
-            for j in range(i + 1, len(problems)):
-                s2 = problems[j].shift
-                if are_batch_shifts_sequentially_compatible(
-                    start_a=s1.start_at,
-                    end_a=s1.end_at,
-                    region_a=s1.service_region,
-                    start_b=s2.start_at,
-                    end_b=s2.end_at,
-                    region_b=s2.service_region,
-                    agency_settings=s1.agency_settings,
-                    client_a=s1.client_id,
-                    client_b=s2.client_id,
-                ):
-                    continue
-                for cand in eligible_by_shift[s1.shift_id]:
-                    v1 = x_vars.get((s1.shift_id, cand.caregiver_id))
-                    v2 = x_vars.get((s2.shift_id, cand.caregiver_id))
-                    if v1 is not None and v2 is not None:
+        # Hard constraint 2: Interval non-overlap & consecutive-arc directional travel per CG.
+        # Non-overlapping pair (i < j) is only constrained when direct transition (i -> j) is
+        # infeasible/unknown AND zero selected intervening shifts break the direct arc:
+        #   x_{i,g} + x_{j,g} - sum_{m in intervening(i, j)} x_{m,g} <= 1
+        for _cg_id, cg_entries in cg_candidate_shifts.items():
+            ordered_cg = sorted(
+                cg_entries,
+                key=lambda item: (item[0].start_at, item[0].end_at, str(item[0].shift_id)),
+            )
+            k = len(ordered_cg)
+            for i in range(k):
+                s1, v1 = ordered_cg[i]
+                for j in range(i + 1, k):
+                    s2, v2 = ordered_cg[j]
+                    if s1.end_at > s2.start_at and s1.start_at < s2.end_at:
+                        model.add(v1 + v2 <= 1)
+                        continue
+                    transfer = evaluate_sequential_transfer(
+                        first_end_at=s1.end_at,
+                        first_region=s1.service_region,
+                        second_start_at=s2.start_at,
+                        second_region=s2.service_region,
+                        agency_settings=s1.agency_settings,
+                        first_client_id=s1.client_id,
+                        second_client_id=s2.client_id,
+                    )
+                    if transfer.feasible:
+                        continue
+                    intervening_vars = [
+                        vm
+                        for sm, vm in ordered_cg
+                        if sm.shift_id not in (s1.shift_id, s2.shift_id)
+                        and s1.end_at <= sm.start_at
+                        and sm.end_at <= s2.start_at
+                    ]
+                    if intervening_vars:
+                        model.add(v1 + v2 - sum(intervening_vars) <= 1)
+                    else:
                         model.add(v1 + v2 <= 1)
 
         # Hard constraint 3: Split-week working-hour limits + Soft overtime & Fairness
@@ -300,13 +330,52 @@ class CPSATScheduler:
             if max_weekly_mins > 0:
                 model.add(max_util_bp * max_weekly_mins >= 10_000 * total_mins)
 
-        # Linear objective terms
-        uncovered_expr = sum(
-            w.uncovered_weight
-            * _URGENCY_MULTIPLIER.get(prob.shift.urgency, 2)
-            * u_vars[prob.shift.shift_id]
+        # Pass 1 objective: strictly maximize urgency-weighted covered slots (minimize uncovered)
+        uncovered_weighted_expr = sum(
+            _URGENCY_MULTIPLIER.get(prob.shift.urgency, 2) * u_vars[prob.shift.shift_id]
             for prob in problems
         )
+        model.minimize(uncovered_weighted_expr)
+
+        raw_status_1, solver_1 = self._solve_fn(model, w.max_time_seconds)
+        term_1 = _ORTOOLS_STATUS_MAP.get(raw_status_1, "UNKNOWN")
+        if term_1 not in ("OPTIMAL", "FEASIBLE") or solver_1 is None:
+            runtime_ms = (perf_counter() - t0) * 1000.0
+            diag = (
+                "Solver terminated with proven INFEASIBLE status in coverage pass."
+                if term_1 == "INFEASIBLE"
+                else (
+                    f"Solver terminated with status {term_1} before producing a feasible "
+                    "allocation; infeasibility is not proven."
+                )
+            )
+            return _build_non_incumbent_plan(
+                solver_mode="ortools_cpsat",
+                termination_status=term_1,
+                problems=problems,
+                runtime_ms=runtime_ms,
+                weights=w,
+                diagnostic=diag,
+                pass1_status=term_1,
+                pass2_status=None,
+            )
+
+        pass1_selected = {pair for pair, var in x_vars.items() if int(solver_1.value(var)) == 1}
+        pass1_uncovered_weighted = sum(
+            _URGENCY_MULTIPLIER.get(prob.shift.urgency, 2)
+            * int(solver_1.value(u_vars[prob.shift.shift_id]))
+            for prob in problems
+        )
+        pass1_max_util = int(solver_1.value(max_util_bp)) if cg_week_entries else 0
+
+        # Pass 2: Fix established Pass 1 urgency-weighted coverage bound & optimize soft costs
+        model.add(uncovered_weighted_expr <= pass1_uncovered_weighted)
+        for pair, var in x_vars.items():
+            model.add_hint(var, 1 if pair in pass1_selected else 0)
+        for prob in problems:
+            sid = prob.shift.shift_id
+            model.add_hint(u_vars[sid], int(solver_1.value(u_vars[sid])))
+
         travel_expr = sum(
             w.travel_weight * (cand.travel_km or 0) * var
             for (_sid, _gid), var in x_vars.items()
@@ -331,8 +400,7 @@ class CPSATScheduler:
         )
 
         model.minimize(
-            uncovered_expr
-            + travel_expr
+            travel_expr
             + overtime_expr
             + fairness_expr
             - pref_bonus_expr
@@ -340,37 +408,33 @@ class CPSATScheduler:
             - skill_bonus_expr
         )
 
-        raw_status, solver = self._solve_fn(model, w.max_time_seconds)
+        remaining_seconds = max(1e-6, w.max_time_seconds - (perf_counter() - t0))
+        raw_status_2, solver_2 = self._pass2_solve_fn(model, remaining_seconds)
         runtime_ms = (perf_counter() - t0) * 1000.0
-        term_status = _ORTOOLS_STATUS_MAP.get(raw_status, "UNKNOWN")
+        term_2 = _ORTOOLS_STATUS_MAP.get(raw_status_2, "UNKNOWN")
 
-        if term_status not in ("OPTIMAL", "FEASIBLE") or solver is None:
-            diag = (
-                "Solver terminated with proven INFEASIBLE status."
-                if term_status == "INFEASIBLE"
-                else (
-                    f"Solver terminated with status {term_status} before producing a feasible "
-                    "allocation; infeasibility is not proven."
-                )
+        if term_2 in ("OPTIMAL", "FEASIBLE") and solver_2 is not None:
+            selected_pairs = {pair for pair, var in x_vars.items() if int(solver_2.value(var)) == 1}
+            final_max_util = int(solver_2.value(max_util_bp)) if cg_week_entries else 0
+            combined_term: SolverTerminationStatus = (
+                "OPTIMAL" if (term_1 == "OPTIMAL" and term_2 == "OPTIMAL") else "FEASIBLE"
             )
-            return _build_non_incumbent_plan(
-                solver_mode="ortools_cpsat",
-                termination_status=term_status,
-                problems=problems,
-                runtime_ms=runtime_ms,
-                weights=w,
-                diagnostic=diag,
-            )
+        else:
+            # Pass 2 timed out (UNKNOWN) or produced no new incumbent: keep Pass 1 incumbent
+            selected_pairs = pass1_selected
+            final_max_util = pass1_max_util
+            combined_term = "FEASIBLE"
 
-        selected_pairs = {pair for pair, var in x_vars.items() if int(solver.value(var)) == 1}
         return _assemble_plan(
             solver_mode="ortools_cpsat",
-            termination_status=term_status,
+            termination_status=combined_term,
             problems=problems,
             selected_pairs=selected_pairs,
             runtime_ms=runtime_ms,
             weights=w,
-            max_util_override=int(solver.value(max_util_bp)) if cg_week_entries else 0,
+            max_util_override=final_max_util,
+            pass1_status=term_1,
+            pass2_status=term_2,
         )
 
 
@@ -442,6 +506,8 @@ def _assemble_plan(
     weights: SolverWeights,
     max_util_override: int | None = None,
     non_incumbent_diagnostic: str | None = None,
+    pass1_status: SolverTerminationStatus | None = None,
+    pass2_status: SolverTerminationStatus | None = None,
 ) -> OptimizationPlan:
     shift_outcomes: dict[UUID, ShiftOptimizationOutcome] = {}
     total_required = 0
@@ -642,6 +708,8 @@ def _assemble_plan(
             max_utilization_bp=max_util_bp,
         ),
         shift_outcomes=shift_outcomes,
+        pass1_termination_status=pass1_status,
+        pass2_termination_status=pass2_status,
     )
 
 
@@ -653,6 +721,8 @@ def _build_non_incumbent_plan(
     runtime_ms: float,
     weights: SolverWeights,
     diagnostic: str,
+    pass1_status: SolverTerminationStatus | None = None,
+    pass2_status: SolverTerminationStatus | None = None,
 ) -> OptimizationPlan:
     return _assemble_plan(
         solver_mode=solver_mode,
@@ -663,6 +733,8 @@ def _build_non_incumbent_plan(
         weights=weights,
         max_util_override=0,
         non_incumbent_diagnostic=diagnostic,
+        pass1_status=pass1_status,
+        pass2_status=pass2_status,
     )
 
 

@@ -11,7 +11,7 @@ from app.domain.scheduling.optimizer import (
     SolverWeights,
     _assemble_plan,
 )
-from app.domain.scheduling.travel import are_batch_shifts_sequentially_compatible
+from app.domain.scheduling.travel import is_shift_insertable_in_sequence
 from app.domain.scheduling.types import CandidateComplianceResult, ShiftSchedulingContext
 from app.domain.scheduling.week_time import (
     WeekIntervalSlice,
@@ -101,22 +101,11 @@ class GreedyScheduler:
                 if (shift.shift_id, cand.caregiver_id) in selected_pairs:
                     continue
 
-                # Hard overlap + directional sequential travel check shared with CP-SAT
-                incompatible = any(
-                    not are_batch_shifts_sequentially_compatible(
-                        start_a=prior.start_at,
-                        end_a=prior.end_at,
-                        region_a=prior.service_region,
-                        start_b=shift.start_at,
-                        end_b=shift.end_at,
-                        region_b=shift.service_region,
-                        agency_settings=shift.agency_settings,
-                        client_a=prior.client_id,
-                        client_b=shift.client_id,
-                    )
-                    for prior in batch_shifts_by_cg[cand.caregiver_id]
-                )
-                if incompatible:
+                # Hard overlap + consecutive predecessor/successor travel check
+                if not is_shift_insertable_in_sequence(
+                    existing_shifts=batch_shifts_by_cg[cand.caregiver_id],
+                    candidate_shift=shift,
+                ):
                     continue
 
                 snap = prob.snapshots_by_caregiver[cand.caregiver_id]

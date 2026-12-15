@@ -20,8 +20,10 @@ from app.domain.scheduling.travel import (
     TransferCheckResult,
     TravelEstimate,
     are_batch_shifts_sequentially_compatible,
+    count_consecutive_sequence_violations,
     estimate_region_travel,
     evaluate_sequential_transfer,
+    is_shift_insertable_in_sequence,
     resolve_max_travel_km,
     resolve_transfer_buffer_minutes,
 )
@@ -40,6 +42,9 @@ from app.domain.scheduling.types import (
     SkillRequirementSpec,
     SolverMode,
     SolverTerminationStatus,
+    compute_credential_policy_hash,
+    compute_scheduling_policy_fingerprint,
+    resolve_shift_credential_specs,
 )
 from app.domain.scheduling.week_time import (
     WeekIntervalSlice,
@@ -82,10 +87,15 @@ __all__ = [
     "are_batch_shifts_sequentially_compatible",
     "compute_agency_week_bounds",
     "compute_candidate_marginal_cost",
+    "compute_credential_policy_hash",
     "compute_existing_minutes_by_week",
+    "compute_scheduling_policy_fingerprint",
+    "count_consecutive_sequence_violations",
     "estimate_region_travel",
     "evaluate_sequential_transfer",
+    "is_shift_insertable_in_sequence",
     "resolve_max_travel_km",
+    "resolve_shift_credential_specs",
     "resolve_transfer_buffer_minutes",
     "split_interval_by_agency_weeks",
 ]
