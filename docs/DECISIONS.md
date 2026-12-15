@@ -148,4 +148,15 @@ Record significant decisions here. Each ADR should include: context, options, de
 **Status:** Accepted (Milestone 3.2)
 **Date:** 2026-12-15
 
+## ADR-018 — Milestone 3.2.1 Joint Existing + Proposed Sequential Travel Chain Validation
+**Context:** Post-3.2 review identified that `optimize_batch()` still ran independent single-shift sequential travel checks (`SEQUENTIAL_TRAVEL_FEASIBILITY`) before optimization, which pre-rejected valid batch shifts `B` and `C` between fixed existing assignments `A` and `D` (`A -> B -> C -> D`) whenever direct `A -> C` or `B -> D` transfers were unknown or infeasible—preventing CP-SAT from ever constructing the valid bridged itinerary.
+**Options:**
+1. Disable `SEQUENTIAL_TRAVEL_FEASIBILITY` during batch optimization and rely solely on pairwise checks between proposed shifts.
+2. Separate single-shift sequential travel (`batch_mode=False`, kept strict for `inspect_shift_candidates()`, `generate_shift_recommendation()`, and 1-shift calls) from joint multi-shift batch validation (`batch_mode=True` in `optimize_batch()` when `len(target_ids) > 1` and multi-shift benchmarks), while reasoning in `CPSATScheduler`, `GreedyScheduler`, and `evaluate_plan_metrics` over each caregiver's combined chronological schedule of deduplicated fixed `confirmed`/`completed` assignments (`existing_assignments ∪ adjacent_assignments` by `assignment_id`) plus optional proposed batch shifts (`ScheduleNode` ordering).
+**Decision:** Implement Option 2 cleanly across compliance, travel helpers, CP-SAT, Greedy, and benchmark evaluation without modifying migrations `0001`–`0007`, Neon, or LLM configs.
+**Rationale:** Allows CP-SAT to unlock bridged itineraries like `A_fixed -> B -> C -> D_fixed` and `B -> E_fixed -> C` while strictly rejecting invalid single shifts (`B` alone, `C` alone, unknown fail-closed edges, overlap, or weekly-hour exceedance), skipping unrelated `(fixed, fixed)` historical pairs to avoid false infeasibility, and guaranteeing zero merged-sequence violations in both Greedy (conservatively skipping multi-shift lookahead gaps) and benchmark evaluation.
+**Consequences:** Greedy remains intentionally conservative when bridging two existing shifts requires multi-shift lookahead without committing an intermediate step first (`B` rejected locally against `D` before `C` is picked); CP-SAT remains the recommended global batch solver.
+**Status:** Accepted (Milestone 3.2.1)
+**Date:** 2026-12-15
+
 Add future ADRs; do not silently change these decisions.

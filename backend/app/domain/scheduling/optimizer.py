@@ -10,7 +10,12 @@ from uuid import UUID
 from ortools.sat.python import cp_model
 
 from app.domain.scheduling.compliance import _resolve_soft_overtime_threshold
-from app.domain.scheduling.travel import evaluate_sequential_transfer
+from app.domain.scheduling.travel import (
+    ScheduleNode,
+    collect_caregiver_fixed_nodes,
+    evaluate_sequential_transfer,
+    shift_to_optional_node,
+)
 from app.domain.scheduling.types import (
     CandidateComplianceResult,
     CaregiverCandidateSnapshot,
@@ -273,45 +278,85 @@ class CPSATScheduler:
             # Hard constraint 1: Demand & uncovered slack balance
             model.add(sum(shift_vars) + u_var == shift.remaining_slots)
 
-        # Hard constraint 2: Interval non-overlap & consecutive-arc directional travel per CG.
-        # Non-overlapping pair (i < j) is only constrained when direct transition (i -> j) is
-        # infeasible/unknown AND zero selected intervening shifts break the direct arc:
-        #   x_{i,g} + x_{j,g} - sum_{m in intervening(i, j)} x_{m,g} <= 1
-        for _cg_id, cg_entries in cg_candidate_shifts.items():
-            ordered_cg = sorted(
-                cg_entries,
-                key=lambda item: (item[0].start_at, item[0].end_at, str(item[0].shift_id)),
+        # Hard constraint 2: Combined existing (fixed) + proposed (optional) consecutive travel.
+        # Unrelated pre-existing fixed->fixed historical edges are skipped to avoid false global
+        # infeasibility; every arc adjacent to at least one optional shift enforces:
+        #   - If a fixed assignment lies strictly between n1 and n2, the arc is always broken.
+        #   - Otherwise: p_1 + p_2 - sum(opt_intervening) <= 1 (fixed presence p = 1, opt = var).
+        for cg_id, cg_entries in cg_candidate_shifts.items():
+            snaps_for_cg = [
+                prob.snapshots_by_caregiver[cg_id]
+                for prob in problems
+                if cg_id in prob.snapshots_by_caregiver
+            ]
+            fixed_nodes = collect_caregiver_fixed_nodes(
+                snapshots=snaps_for_cg,
+                default_agency_settings=cg_entries[0][0].agency_settings,
             )
-            k = len(ordered_cg)
+            combined: list[tuple[ScheduleNode, cp_model.IntVar | None]] = [
+                *((fn, None) for fn in fixed_nodes),
+                *((shift_to_optional_node(sh), var) for sh, var in cg_entries),
+            ]
+            combined.sort(
+                key=lambda item: (
+                    item[0].start_at,
+                    item[0].end_at,
+                    0 if item[0].is_fixed else 1,
+                    item[0].node_id,
+                )
+            )
+            k = len(combined)
             for i in range(k):
-                s1, v1 = ordered_cg[i]
+                n1, v1 = combined[i]
                 for j in range(i + 1, k):
-                    s2, v2 = ordered_cg[j]
-                    if s1.end_at > s2.start_at and s1.start_at < s2.end_at:
-                        model.add(v1 + v2 <= 1)
+                    n2, v2 = combined[j]
+                    if n1.is_fixed and n2.is_fixed:
                         continue
+                    if n1.end_at > n2.start_at and n1.start_at < n2.end_at:
+                        if v1 is not None and v2 is not None:
+                            model.add(v1 + v2 <= 1)
+                        elif v1 is not None:
+                            model.add(v1 == 0)
+                        elif v2 is not None:
+                            model.add(v2 == 0)
+                        continue
+
+                    settings = n2.agency_settings or n1.agency_settings
                     transfer = evaluate_sequential_transfer(
-                        first_end_at=s1.end_at,
-                        first_region=s1.service_region,
-                        second_start_at=s2.start_at,
-                        second_region=s2.service_region,
-                        agency_settings=s1.agency_settings,
-                        first_client_id=s1.client_id,
-                        second_client_id=s2.client_id,
+                        first_end_at=n1.end_at,
+                        first_region=n1.service_region,
+                        second_start_at=n2.start_at,
+                        second_region=n2.service_region,
+                        agency_settings=settings,
+                        first_client_id=n1.client_id,
+                        second_client_id=n2.client_id,
                     )
                     if transfer.feasible:
                         continue
-                    intervening_vars = [
-                        vm
-                        for sm, vm in ordered_cg
-                        if sm.shift_id not in (s1.shift_id, s2.shift_id)
-                        and s1.end_at <= sm.start_at
-                        and sm.end_at <= s2.start_at
+
+                    between = [
+                        (nm, vm)
+                        for idx_m, (nm, vm) in enumerate(combined)
+                        if idx_m not in (i, j)
+                        and n1.end_at <= nm.start_at
+                        and nm.end_at <= n2.start_at
                     ]
-                    if intervening_vars:
-                        model.add(v1 + v2 - sum(intervening_vars) <= 1)
-                    else:
-                        model.add(v1 + v2 <= 1)
+                    if any(nm.is_fixed for nm, _vm in between):
+                        # Fixed existing node always intervenes between n1 and n2 cleanly
+                        continue
+
+                    opt_intervening = [vm for _nm, vm in between if vm is not None]
+                    if v1 is not None and v2 is not None:
+                        if opt_intervening:
+                            model.add(v1 + v2 - sum(opt_intervening) <= 1)
+                        else:
+                            model.add(v1 + v2 <= 1)
+                    elif v1 is None and v2 is not None:
+                        # Fixed prior n1 -> Optional n2: v2 <= sum(opt_intervening)
+                        model.add(v2 <= sum(opt_intervening) if opt_intervening else v2 == 0)
+                    elif v1 is not None and v2 is None:
+                        # Optional n1 -> Fixed next n2: v1 <= sum(opt_intervening)
+                        model.add(v1 <= sum(opt_intervening) if opt_intervening else v1 == 0)
 
         # Hard constraint 3: Split-week working-hour limits + Soft overtime & Fairness
         overtime_vars: list[cp_model.IntVar] = []

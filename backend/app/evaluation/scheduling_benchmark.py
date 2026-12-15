@@ -22,8 +22,9 @@ from app.domain.scheduling import (
     ShiftSchedulingContext,
     SkillRequirementSpec,
     SolverWeights,
+    collect_caregiver_fixed_nodes,
     compute_existing_minutes_by_week,
-    count_consecutive_sequence_violations,
+    count_merged_sequence_violations,
     split_interval_by_agency_weeks,
 )
 from app.domain.scheduling.compliance import _resolve_soft_overtime_threshold
@@ -81,10 +82,12 @@ def build_problems_from_agency_db(
         f_summary = compliance.evaluate_shift(
             shift=f_batch.shift,
             candidates=f_batch.retrieved_candidates,
+            batch_mode=len(target_ids) > 1,
         )
         e_summary = compliance.evaluate_shift(
             shift=e_batch.shift,
             candidates=e_batch.retrieved_candidates,
+            batch_mode=len(target_ids) > 1,
         )
 
         true_eligible_ids = {c.caregiver_id for c in e_summary.candidates if c.eligible}
@@ -310,9 +313,15 @@ def build_problems_from_synthetic_profile(
                 coarse_snaps.append(snap_s)
 
         full_summary = compliance.evaluate_shift(
-            shift=ctx, candidates=list(per_shift_snaps.values())
+            shift=ctx,
+            candidates=list(per_shift_snaps.values()),
+            batch_mode=True,
         )
-        coarse_summary = compliance.evaluate_shift(shift=ctx, candidates=coarse_snaps)
+        coarse_summary = compliance.evaluate_shift(
+            shift=ctx,
+            candidates=coarse_snaps,
+            batch_mode=True,
+        )
         true_ids = {c.caregiver_id for c in full_summary.candidates if c.eligible}
         coarse_ids = {c.caregiver_id for c in coarse_summary.candidates if c.eligible}
         total_true_eligible += len(true_ids)
@@ -626,7 +635,7 @@ def build_multi_stop_travel_stress_problems() -> list[SchedulingProblemInput]:
         SchedulingProblemInput(
             shift=s,
             snapshots_by_caregiver=snaps,
-            compliance=comp.evaluate_shift(shift=s, candidates=[cg]),
+            compliance=comp.evaluate_shift(shift=s, candidates=[cg], batch_mode=len(shifts) > 1),
         )
         for s in shifts
     ]
@@ -655,9 +664,15 @@ def evaluate_plan_metrics(
 
     assigned_shifts: dict[UUID, list[ShiftSchedulingContext]] = defaultdict(list)
     cg_week_totals: dict[tuple[UUID, str], tuple[int, int, int]] = {}
+    snaps_by_cg: dict[UUID, list[CaregiverCandidateSnapshot]] = defaultdict(list)
+    settings_by_cg: dict[UUID, dict[str, Any]] = {}
 
     for prob in problems:
         shift = prob.shift
+        for cg_id, snap in prob.snapshots_by_caregiver.items():
+            snaps_by_cg[cg_id].append(snap)
+            if cg_id not in settings_by_cg:
+                settings_by_cg[cg_id] = shift.agency_settings
         shift_slices = split_interval_by_agency_weeks(
             start_at=shift.start_at,
             end_at=shift.end_at,
@@ -706,8 +721,15 @@ def evaluate_plan_metrics(
             if alloc.preference_score > 0:
                 preferred_matches += 1
 
-    for cg_selected in assigned_shifts.values():
-        compliance_violations += count_consecutive_sequence_violations(selected_shifts=cg_selected)
+    for cg_id, cg_selected in assigned_shifts.items():
+        fixed_nodes = collect_caregiver_fixed_nodes(
+            snapshots=snaps_by_cg.get(cg_id, []),
+            default_agency_settings=settings_by_cg.get(cg_id),
+        )
+        compliance_violations += count_merged_sequence_violations(
+            fixed_nodes=fixed_nodes,
+            selected_shifts=cg_selected,
+        )
 
     total_soft_ot = sum(max(0, tot - th) for tot, _cap, th in cg_week_totals.values())
     util_bps = [

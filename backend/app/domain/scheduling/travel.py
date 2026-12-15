@@ -338,3 +338,138 @@ def count_consecutive_sequence_violations(*, selected_shifts: list[Any]) -> int:
         ).feasible:
             violations += 1
     return violations
+
+
+@dataclass(frozen=True)
+class ScheduleNode:
+    """Unified node representing either a fixed existing assignment or an optional batch shift."""
+
+    node_id: str
+    is_fixed: bool
+    start_at: datetime
+    end_at: datetime
+    service_region: str
+    client_id: UUID | None
+    agency_settings: dict[str, Any] | None
+    shift_id: UUID | None = None
+
+
+def collect_caregiver_fixed_nodes(
+    *,
+    snapshots: list[Any],
+    default_agency_settings: dict[str, Any] | None = None,
+) -> list[ScheduleNode]:
+    """Deduplicate confirmed/completed spans in existing and adjacent assignments."""
+    by_assign_id: dict[UUID, Any] = {}
+    for snap in snapshots:
+        for span in snap.existing_assignments:
+            if span.status in ("confirmed", "completed"):
+                by_assign_id[span.assignment_id] = span
+        for adj in getattr(snap, "adjacent_assignments", ()):
+            if adj.status in ("confirmed", "completed"):
+                by_assign_id[adj.assignment_id] = adj
+
+    nodes = [
+        ScheduleNode(
+            node_id=f"fixed:{sp.assignment_id}",
+            is_fixed=True,
+            start_at=sp.start_at,
+            end_at=sp.end_at,
+            service_region=sp.service_region,
+            client_id=sp.client_id,
+            agency_settings=default_agency_settings,
+            shift_id=sp.shift_id,
+        )
+        for sp in by_assign_id.values()
+    ]
+    nodes.sort(key=lambda n: (n.start_at, n.end_at, n.node_id))
+    return nodes
+
+
+def shift_to_optional_node(shift: Any) -> ScheduleNode:
+    """Wrap a target shift context as an optional batch node."""
+    return ScheduleNode(
+        node_id=f"opt:{shift.shift_id}",
+        is_fixed=False,
+        start_at=shift.start_at,
+        end_at=shift.end_at,
+        service_region=shift.service_region,
+        client_id=shift.client_id,
+        agency_settings=shift.agency_settings,
+        shift_id=shift.shift_id,
+    )
+
+
+def _node_sort_key(node: ScheduleNode) -> tuple[datetime, datetime, int, str]:
+    return (node.start_at, node.end_at, 0 if node.is_fixed else 1, node.node_id)
+
+
+def is_shift_insertable_in_merged_sequence(
+    *,
+    fixed_nodes: list[ScheduleNode],
+    existing_batch_shifts: list[Any],
+    candidate_shift: Any,
+) -> bool:
+    """Validate overlap & consecutive transfer feasibility across merged fixed+proposed nodes."""
+    cand_node = shift_to_optional_node(candidate_shift)
+    opt_nodes = [shift_to_optional_node(s) for s in existing_batch_shifts]
+    merged = sorted([*fixed_nodes, *opt_nodes, cand_node], key=_node_sort_key)
+
+    for idx, node in enumerate(merged):
+        if node.node_id != cand_node.node_id:
+            if node.end_at > cand_node.start_at and node.start_at < cand_node.end_at:
+                return False
+        if idx + 1 >= len(merged):
+            continue
+        nxt = merged[idx + 1]
+        if node.is_fixed and nxt.is_fixed:
+            continue
+        if node.end_at > nxt.start_at:
+            return False
+        settings = nxt.agency_settings or node.agency_settings
+        if not evaluate_sequential_transfer(
+            first_end_at=node.end_at,
+            first_region=node.service_region,
+            second_start_at=nxt.start_at,
+            second_region=nxt.service_region,
+            agency_settings=settings,
+            first_client_id=node.client_id,
+            second_client_id=nxt.client_id,
+        ).feasible:
+            return False
+
+    return True
+
+
+def count_merged_sequence_violations(
+    *,
+    fixed_nodes: list[ScheduleNode],
+    selected_shifts: list[Any],
+) -> int:
+    """Count overlap or consecutive transfer violations in one caregiver's merged sequence."""
+    if not selected_shifts:
+        return 0
+    opt_nodes = [shift_to_optional_node(s) for s in selected_shifts]
+    merged = sorted([*fixed_nodes, *opt_nodes], key=_node_sort_key)
+
+    violations = 0
+    for idx in range(len(merged) - 1):
+        curr = merged[idx]
+        nxt = merged[idx + 1]
+        if curr.is_fixed and nxt.is_fixed:
+            continue
+        if curr.end_at > nxt.start_at:
+            violations += 1
+            continue
+        settings = nxt.agency_settings or curr.agency_settings
+        if not evaluate_sequential_transfer(
+            first_end_at=curr.end_at,
+            first_region=curr.service_region,
+            second_start_at=nxt.start_at,
+            second_region=nxt.service_region,
+            agency_settings=settings,
+            first_client_id=curr.client_id,
+            second_client_id=nxt.client_id,
+        ).feasible:
+            violations += 1
+    return violations

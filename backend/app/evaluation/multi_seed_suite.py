@@ -363,7 +363,11 @@ def build_seeded_scenario(
         SchedulingProblemInput(
             shift=ctx,
             snapshots_by_caregiver=snap_map,
-            compliance=compliance.evaluate_shift(shift=ctx, candidates=cg_snaps),
+            compliance=compliance.evaluate_shift(
+                shift=ctx,
+                candidates=cg_snaps,
+                batch_mode=len(shifts) > 1,
+            ),
         )
         for ctx in shifts
     ]

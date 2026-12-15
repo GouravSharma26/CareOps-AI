@@ -31,10 +31,12 @@ class DeterministicComplianceEngine:
         *,
         shift: ShiftSchedulingContext,
         candidates: list[CaregiverCandidateSnapshot],
+        batch_mode: bool = False,
     ) -> ShiftComplianceSummary:
         """Evaluate every candidate for `shift` and compile uncovered-shift diagnosis."""
         results = [
-            self.evaluate_candidate(shift=shift, candidate=candidate) for candidate in candidates
+            self.evaluate_candidate(shift=shift, candidate=candidate, batch_mode=batch_mode)
+            for candidate in candidates
         ]
         rejected_by_rule: dict[str, int] = defaultdict(int)
         unknown_by_rule: dict[str, int] = defaultdict(int)
@@ -76,8 +78,9 @@ class DeterministicComplianceEngine:
         *,
         shift: ShiftSchedulingContext,
         candidate: CaregiverCandidateSnapshot,
+        batch_mode: bool = False,
     ) -> CandidateComplianceResult:
-        """Run all 9 deterministic hard compliance rules for `(shift, candidate)`."""
+        """Run all 9 deterministic hard rules (`SEQUENTIAL_TRAVEL_FEASIBILITY` defers in batch)."""
         checks: list[RuleCheckResult] = [
             self._check_caregiver_active(candidate),
             self._check_duplicate_active_assignment(shift, candidate),
@@ -100,7 +103,9 @@ class DeterministicComplianceEngine:
         )
         checks.append(region_check)
 
-        seq_travel_check = self._check_sequential_travel_feasibility(shift, candidate)
+        seq_travel_check = self._check_sequential_travel_feasibility(
+            shift, candidate, batch_mode=batch_mode
+        )
         checks.append(seq_travel_check)
 
         eligible = all(chk.outcome == "pass" for chk in checks)
@@ -565,6 +570,8 @@ class DeterministicComplianceEngine:
         self,
         shift: ShiftSchedulingContext,
         candidate: CaregiverCandidateSnapshot,
+        *,
+        batch_mode: bool = False,
     ) -> RuleCheckResult:
         merged_by_id = {span.assignment_id: span for span in candidate.existing_assignments}
         for adj in candidate.adjacent_assignments:
@@ -572,6 +579,19 @@ class DeterministicComplianceEngine:
         active_spans = [
             span for span in merged_by_id.values() if span.status in ("confirmed", "completed")
         ]
+        if batch_mode:
+            return RuleCheckResult(
+                rule_code="SEQUENTIAL_TRAVEL_FEASIBILITY",
+                outcome="pass",
+                evidence_ref=f"caregiver:{candidate.caregiver_id}",
+                message=(
+                    "Deferred sequential travel check to joint existing+proposed chain optimizer"
+                ),
+                details={
+                    "deferred_to_batch_chain": True,
+                    "adjacent_assignment_count": len(active_spans),
+                },
+            )
         prior_spans = [span for span in active_spans if span.end_at <= shift.start_at]
         next_spans = [span for span in active_spans if span.start_at >= shift.end_at]
 

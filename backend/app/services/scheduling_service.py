@@ -277,6 +277,7 @@ class SchedulingService:
             summary = self._compliance.evaluate_shift(
                 shift=batch.shift,
                 candidates=batch.retrieved_candidates,
+                batch_mode=len(target_ids) > 1,
             )
             summaries[sid] = summary
             cred_hashes[sid] = compute_credential_policy_hash(batch.shift.credential_requirements)

@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from time import perf_counter
+from typing import Any
 from uuid import UUID
 
 from app.domain.scheduling.optimizer import (
@@ -11,8 +12,17 @@ from app.domain.scheduling.optimizer import (
     SolverWeights,
     _assemble_plan,
 )
-from app.domain.scheduling.travel import is_shift_insertable_in_sequence
-from app.domain.scheduling.types import CandidateComplianceResult, ShiftSchedulingContext
+from app.domain.scheduling.travel import (
+    ScheduleNode,
+    collect_caregiver_fixed_nodes,
+    count_merged_sequence_violations,
+    is_shift_insertable_in_merged_sequence,
+)
+from app.domain.scheduling.types import (
+    CandidateComplianceResult,
+    CaregiverCandidateSnapshot,
+    ShiftSchedulingContext,
+)
 from app.domain.scheduling.week_time import (
     WeekIntervalSlice,
     compute_existing_minutes_by_week,
@@ -51,6 +61,21 @@ class GreedyScheduler:
         batch_shifts_by_cg: dict[UUID, list[ShiftSchedulingContext]] = defaultdict(list)
         batch_week_added: dict[tuple[UUID, str], int] = defaultdict(int)
         selected_pairs: set[tuple[UUID, UUID]] = set()
+
+        snaps_by_cg: dict[UUID, list[CaregiverCandidateSnapshot]] = defaultdict(list)
+        settings_by_cg: dict[UUID, dict[str, Any]] = {}
+        for prob in ordered:
+            for cg_id, snap in prob.snapshots_by_caregiver.items():
+                snaps_by_cg[cg_id].append(snap)
+                if cg_id not in settings_by_cg:
+                    settings_by_cg[cg_id] = prob.shift.agency_settings
+        fixed_nodes_by_cg: dict[UUID, list[ScheduleNode]] = {
+            cg_id: collect_caregiver_fixed_nodes(
+                snapshots=snaps,
+                default_agency_settings=settings_by_cg.get(cg_id),
+            )
+            for cg_id, snaps in snaps_by_cg.items()
+        }
 
         for prob in ordered:
             shift = prob.shift
@@ -101,9 +126,10 @@ class GreedyScheduler:
                 if (shift.shift_id, cand.caregiver_id) in selected_pairs:
                     continue
 
-                # Hard overlap + consecutive predecessor/successor travel check
-                if not is_shift_insertable_in_sequence(
-                    existing_shifts=batch_shifts_by_cg[cand.caregiver_id],
+                # Hard overlap + consecutive travel check across merged fixed + selected schedule
+                if not is_shift_insertable_in_merged_sequence(
+                    fixed_nodes=fixed_nodes_by_cg.get(cand.caregiver_id, []),
+                    existing_batch_shifts=batch_shifts_by_cg[cand.caregiver_id],
                     candidate_shift=shift,
                 ):
                     continue
@@ -128,6 +154,18 @@ class GreedyScheduler:
                 for sl in shift_slices:
                     batch_week_added[(cand.caregiver_id, sl.week_key)] += sl.minutes
                 chosen_for_shift += 1
+
+        # Defensive guarantee: never emit a merged existing+selected schedule with violations.
+        for cg_id, cg_shifts in batch_shifts_by_cg.items():
+            if (
+                count_merged_sequence_violations(
+                    fixed_nodes=fixed_nodes_by_cg.get(cg_id, []),
+                    selected_shifts=cg_shifts,
+                )
+                > 0
+            ):
+                for dropped in cg_shifts:
+                    selected_pairs.discard((dropped.shift_id, cg_id))
 
         runtime_ms = (perf_counter() - t0) * 1000.0
         return _assemble_plan(

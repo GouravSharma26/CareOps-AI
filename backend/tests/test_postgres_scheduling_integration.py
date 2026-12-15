@@ -1132,3 +1132,342 @@ def test_09_scheduling_policy_fingerprint_invalidation_and_concurrency(
                 persist=True,
                 before_persist_hook=_mutate_agency_policy_mid_flight,
             )
+
+
+def test_10_batch_existing_plus_proposed_sequential_chain_and_single_shift_preservation(
+    sched_test_env: tuple[Engine, Settings, TestClient, dict[str, object]],
+) -> None:
+    """Verify PostgreSQL optimize_batch bridges A->B->C->D & preserves single-shift rejection."""
+    from app.models.credential import Credential
+
+    engine, _settings, _client, _ctx = sched_test_env
+    agency_id = uuid4()
+    anchor = datetime(2027, 3, 1, 13, 0, tzinfo=UTC)  # Monday 08:00 EST
+
+    with Session(engine) as session:
+        agency = Agency(
+            id=agency_id,
+            name="M321 Sequential Chain Agency",
+            slug=f"m321-chain-{agency_id.hex[:8]}",
+            timezone="America/New_York",
+            settings_json={
+                "max_travel_km": 40,
+                "min_transfer_buffer_minutes": 10,
+                "fail_closed_unknown_travel": True,
+                "region_distances": {
+                    "HomeHub->HubA": {"distance_km": 10, "travel_minutes": 15},
+                    "HomeHub->HubB": {"distance_km": 10, "travel_minutes": 15},
+                    "HomeHub->HubC": {"distance_km": 10, "travel_minutes": 15},
+                    "HomeHub->HubD": {"distance_km": 10, "travel_minutes": 15},
+                    "HomeHub->HubE": {"distance_km": 10, "travel_minutes": 15},
+                    "HubA->HubB": {"distance_km": 6, "travel_minutes": 15},
+                    "HubB->HubC": {"distance_km": 7, "travel_minutes": 15},
+                    "HubC->HubD": {"distance_km": 6, "travel_minutes": 15},
+                    "HubB->HubE": {"distance_km": 5, "travel_minutes": 15},
+                    "HubE->HubC": {"distance_km": 5, "travel_minutes": 15},
+                },
+            },
+        )
+        session.add(agency)
+        session.flush()
+
+        clients = {
+            region: Client(
+                id=uuid4(),
+                agency_id=agency_id,
+                synthetic_code=f"CL-M321-{region}",
+                display_name=f"Client {region}",
+                service_region=region,
+                service_address_synthetic=f"100 {region} Rd",
+                status="active",
+            )
+            for region in ("HubA", "HubB", "HubC", "HubD", "HubE")
+        }
+        cg = Caregiver(
+            id=uuid4(),
+            agency_id=agency_id,
+            synthetic_code="CG-M321-CHAIN",
+            display_name="M321 Chain Caregiver",
+            synthetic_phone="+1-555-0199",
+            home_region="HomeHub",
+            status="active",
+            max_weekly_minutes=2400,
+        )
+        session.add_all([*clients.values(), cg])
+        session.flush()
+
+        session.add_all(
+            [
+                Credential(
+                    id=uuid4(),
+                    agency_id=agency_id,
+                    caregiver_id=cg.id,
+                    credential_type=ctype,
+                    credential_number_synthetic=f"SYN-M321-{ctype}",
+                    status="valid",
+                    issued_at=anchor - timedelta(days=30),
+                    expires_at=anchor + timedelta(days=180),
+                    verification_source="synthetic_registry",
+                )
+                for ctype in ("CPR_FIRST_AID", "BACKGROUND_CHECK")
+            ]
+        )
+        session.add(
+            CaregiverAvailability(
+                id=uuid4(),
+                agency_id=agency_id,
+                caregiver_id=cg.id,
+                start_at=anchor - timedelta(hours=2),
+                end_at=anchor + timedelta(hours=12),
+                availability_status="available",
+            )
+        )
+
+        # Fixed assignments A (08:00-09:00 HubA) and D (14:00-15:00 HubD)
+        sh_a = Shift(
+            id=uuid4(),
+            agency_id=agency_id,
+            client_id=clients["HubA"].id,
+            external_ref="SH-M321-A",
+            start_at=anchor,
+            end_at=anchor + timedelta(hours=1),
+            timezone="America/New_York",
+            service_region="HubA",
+            status="assigned",
+            urgency="low",
+            required_staff_count=1,
+        )
+        sh_b = Shift(
+            id=uuid4(),
+            agency_id=agency_id,
+            client_id=clients["HubB"].id,
+            external_ref="SH-M321-B",
+            start_at=anchor + timedelta(hours=2),
+            end_at=anchor + timedelta(hours=3),
+            timezone="America/New_York",
+            service_region="HubB",
+            status="uncovered",
+            urgency="high",
+            required_staff_count=1,
+        )
+        sh_c = Shift(
+            id=uuid4(),
+            agency_id=agency_id,
+            client_id=clients["HubC"].id,
+            external_ref="SH-M321-C",
+            start_at=anchor + timedelta(hours=4),
+            end_at=anchor + timedelta(hours=5),
+            timezone="America/New_York",
+            service_region="HubC",
+            status="uncovered",
+            urgency="high",
+            required_staff_count=1,
+        )
+        sh_d = Shift(
+            id=uuid4(),
+            agency_id=agency_id,
+            client_id=clients["HubD"].id,
+            external_ref="SH-M321-D",
+            start_at=anchor + timedelta(hours=6),
+            end_at=anchor + timedelta(hours=7),
+            timezone="America/New_York",
+            service_region="HubD",
+            status="assigned",
+            urgency="low",
+            required_staff_count=1,
+        )
+        session.add_all([sh_a, sh_b, sh_c, sh_d])
+        session.flush()
+
+        session.add_all(
+            [
+                ShiftAssignment(
+                    id=uuid4(),
+                    agency_id=agency_id,
+                    shift_id=sh_a.id,
+                    caregiver_id=cg.id,
+                    status="confirmed",
+                    assignment_start_at=sh_a.start_at,
+                    assignment_end_at=sh_a.end_at,
+                ),
+                ShiftAssignment(
+                    id=uuid4(),
+                    agency_id=agency_id,
+                    shift_id=sh_d.id,
+                    caregiver_id=cg.id,
+                    status="confirmed",
+                    assignment_start_at=sh_d.start_at,
+                    assignment_end_at=sh_d.end_at,
+                ),
+            ]
+        )
+        sh_b_id = sh_b.id
+        sh_c_id = sh_c.id
+        client_b_id = clients["HubB"].id
+        client_c_id = clients["HubC"].id
+        client_e_id = clients["HubE"].id
+        session.commit()
+
+    with Session(engine) as session:
+        svc = SchedulingService(session)
+        # Single-shift inspection still strictly validates direct neighbors (A->C / B->D unknown).
+        cand_b = svc.inspect_shift_candidates(agency_id=agency_id, shift_id=sh_b_id)
+        cand_c = svc.inspect_shift_candidates(agency_id=agency_id, shift_id=sh_c_id)
+        assert cand_b.eligible_count == 0
+        assert cand_c.eligible_count == 0
+
+        # Single-shift batch call also preserves single-shift rejection of B alone.
+        single_opt = svc.optimize_batch(
+            agency_id=agency_id,
+            shift_ids=[sh_b_id],
+            solver_mode="ortools_cpsat",
+            actor_id="coord:m321-single",
+            persist=False,
+        )
+        assert single_opt.total_filled_slots == 0
+
+        # Joint optimize_batch over [B, C] bridges A->B->C->D with 2/2 filled slots!
+        pre_assign_cnt = session.scalar(
+            select(func.count())
+            .select_from(ShiftAssignment)
+            .where(ShiftAssignment.agency_id == agency_id)
+        )
+        batch_opt = svc.optimize_batch(
+            agency_id=agency_id,
+            shift_ids=[sh_b_id, sh_c_id],
+            solver_mode="ortools_cpsat",
+            actor_id="coord:m321-batch",
+            persist=True,
+        )
+        assert batch_opt.total_filled_slots == 2
+        assert batch_opt.coverage_outcome == "full"
+        assert batch_opt.solver_termination_status in ("OPTIMAL", "FEASIBLE")
+        post_assign_cnt = session.scalar(
+            select(func.count())
+            .select_from(ShiftAssignment)
+            .where(ShiftAssignment.agency_id == agency_id)
+        )
+        # Recommendations remain proposal-only (never mutate ShiftAssignment).
+        assert post_assign_cnt == pre_assign_cnt
+
+        # Intermediate fixed node test: fresh caregiver cg2 has fixed E between B2 and C2 on day2
+        cg2 = Caregiver(
+            id=uuid4(),
+            agency_id=agency_id,
+            synthetic_code="CG-M321-MIDFIXED",
+            display_name="M321 Mid Fixed Caregiver",
+            synthetic_phone="+1-555-0198",
+            home_region="HomeHub",
+            status="active",
+            max_weekly_minutes=2400,
+        )
+        session.add(cg2)
+        session.flush()
+        session.add_all(
+            [
+                Credential(
+                    id=uuid4(),
+                    agency_id=agency_id,
+                    caregiver_id=cg2.id,
+                    credential_type=ctype,
+                    credential_number_synthetic=f"SYN-M321-CG2-{ctype}",
+                    status="valid",
+                    issued_at=anchor - timedelta(days=30),
+                    expires_at=anchor + timedelta(days=180),
+                    verification_source="synthetic_registry",
+                )
+                for ctype in ("CPR_FIRST_AID", "BACKGROUND_CHECK")
+            ]
+        )
+
+        day2 = anchor + timedelta(days=2)
+        sh_e2 = Shift(
+            id=uuid4(),
+            agency_id=agency_id,
+            client_id=client_e_id,
+            external_ref="SH-M321-E2",
+            start_at=day2 + timedelta(hours=2),
+            end_at=day2 + timedelta(hours=3),
+            timezone="America/New_York",
+            service_region="HubE",
+            status="assigned",
+            urgency="low",
+            required_staff_count=1,
+        )
+        sh_b2 = Shift(
+            id=uuid4(),
+            agency_id=agency_id,
+            client_id=client_b_id,
+            external_ref="SH-M321-B2",
+            start_at=day2,
+            end_at=day2 + timedelta(hours=1),
+            timezone="America/New_York",
+            service_region="HubB",
+            status="uncovered",
+            urgency="high",
+            required_staff_count=1,
+        )
+        sh_c2 = Shift(
+            id=uuid4(),
+            agency_id=agency_id,
+            client_id=client_c_id,
+            external_ref="SH-M321-C2",
+            start_at=day2 + timedelta(hours=4),
+            end_at=day2 + timedelta(hours=5),
+            timezone="America/New_York",
+            service_region="HubC",
+            status="uncovered",
+            urgency="high",
+            required_staff_count=1,
+        )
+        session.add_all([sh_e2, sh_b2, sh_c2])
+        session.flush()
+        session.add_all(
+            [
+                ShiftAssignment(
+                    id=uuid4(),
+                    agency_id=agency_id,
+                    shift_id=sh_e2.id,
+                    caregiver_id=cg2.id,
+                    status="confirmed",
+                    assignment_start_at=sh_e2.start_at,
+                    assignment_end_at=sh_e2.end_at,
+                ),
+                CaregiverAvailability(
+                    id=uuid4(),
+                    agency_id=agency_id,
+                    caregiver_id=cg2.id,
+                    start_at=day2 - timedelta(hours=1),
+                    end_at=day2 + timedelta(hours=7),
+                    availability_status="available",
+                ),
+            ]
+        )
+        sh_b2_id = sh_b2.id
+        sh_c2_id = sh_c2.id
+        session.commit()
+
+        # Use a dedicated HubB->HubC unmapped assertion: cg2 has only HomeHub->HubB/HubC/HubE,
+        # HubB->HubE, HubE->HubC, plus cg's HubB->HubC removed or tested with another agency?
+        # Here cg2 starts on day2 with fixed E2 (HubE); make agency remove HubB->HubC first:
+        agency_row = session.get(Agency, agency_id)
+        assert agency_row is not None
+        agency_row.settings_json = {
+            **agency_row.settings_json,
+            "region_distances": {
+                k: v
+                for k, v in agency_row.settings_json["region_distances"].items()
+                if k != "HubB->HubC"
+            },
+        }
+        session.commit()
+
+        for mode in ("ortools_cpsat", "greedy_baseline"):
+            inter_opt = SchedulingService(session).optimize_batch(
+                agency_id=agency_id,
+                shift_ids=[sh_b2_id, sh_c2_id],
+                solver_mode=mode,
+                actor_id=f"coord:m321-inter-{mode}",
+                persist=False,
+            )
+            assert inter_opt.total_filled_slots == 2

@@ -1,5 +1,6 @@
 """Offline unit tests for Milestone 3 Scheduling Intelligence engines & evaluation."""
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -17,7 +18,9 @@ from app.domain.scheduling import (
     ShiftSchedulingContext,
     SkillRequirementSpec,
     SolverWeights,
+    collect_caregiver_fixed_nodes,
     compute_existing_minutes_by_week,
+    count_merged_sequence_violations,
     split_interval_by_agency_weeks,
 )
 from app.evaluation.multi_seed_suite import run_multi_seed_evaluation_suite
@@ -115,6 +118,7 @@ def _make_candidate(
     credentials_by_type: dict[str, list[dict[str, object]]] | None = None,
     availability_windows: list[dict[str, object]] | None = None,
     existing_assignments: list[ExistingAssignmentSpan] | None = None,
+    adjacent_assignments: list[ExistingAssignmentSpan] | None = None,
     client_continuity_visits: dict[UUID, int] | None = None,
 ) -> CaregiverCandidateSnapshot:
     return CaregiverCandidateSnapshot(
@@ -145,6 +149,7 @@ def _make_candidate(
             ]
         ),
         existing_assignments=existing_assignments or [],
+        adjacent_assignments=adjacent_assignments or [],
         client_continuity_visits=client_continuity_visits or {},
     )
 
@@ -1193,3 +1198,351 @@ def test_m32_lexicographic_two_pass_and_pass2_timeout() -> None:
     assert timeout_pass2_plan.solver_termination_status == "FEASIBLE"
     assert timeout_pass2_plan.pass1_termination_status == "OPTIMAL"
     assert timeout_pass2_plan.pass2_termination_status == "UNKNOWN"
+
+
+def test_m321_bridged_existing_plus_proposed_sequential_chain() -> None:
+    """Milestone 3.2.1 regression suite covering all 10 assertions + intermediate fixed chain."""
+    engine = DeterministicComplianceEngine()
+    agency_id = uuid4()
+    anchor = datetime(2026, 12, 24, 13, 0, tzinfo=UTC)  # 08:00 EST Thursday
+    # Directional map: A->B, B->C, C->D are feasible (20 min vs 45-60 min gap);
+    # A->C, B->D, and reverse edges are intentionally omitted (unknown -> fail closed).
+    settings: dict[str, object] = {
+        "max_travel_km": 40,
+        "min_transfer_buffer_minutes": 10,
+        "fail_closed_unknown_travel": True,
+        "region_distances": {
+            "HomeHub->ZoneA": {"distance_km": 10, "travel_minutes": 15},
+            "HomeHub->ZoneB": {"distance_km": 10, "travel_minutes": 15},
+            "HomeHub->ZoneC": {"distance_km": 10, "travel_minutes": 15},
+            "HomeHub->ZoneD": {"distance_km": 10, "travel_minutes": 15},
+            "ZoneA->ZoneB": {"distance_km": 6, "travel_minutes": 15},
+            "ZoneB->ZoneC": {"distance_km": 7, "travel_minutes": 15},
+            "ZoneC->ZoneD": {"distance_km": 6, "travel_minutes": 15},
+            "ZoneB->ZoneA": {"distance_km": 9, "travel_minutes": 90},  # impossible reverse
+        },
+    }
+
+    span_a = ExistingAssignmentSpan(
+        assignment_id=uuid4(),
+        shift_id=uuid4(),
+        client_id=uuid4(),
+        start_at=anchor,
+        end_at=anchor + timedelta(hours=1),  # 08:00-09:00
+        status="confirmed",
+        service_region="ZoneA",
+    )
+    span_d = ExistingAssignmentSpan(
+        assignment_id=uuid4(),
+        shift_id=uuid4(),
+        client_id=uuid4(),
+        start_at=anchor + timedelta(hours=6),  # 14:00-15:00
+        end_at=anchor + timedelta(hours=7),
+        status="confirmed",
+        service_region="ZoneD",
+    )
+    shift_b = _make_shift(
+        agency_id=agency_id,
+        start_at=anchor + timedelta(hours=2),  # 10:00-11:00 (gap A->B = 60m)
+        duration_hours=1,
+        service_region="ZoneB",
+        agency_settings=settings,
+    )
+    shift_c = _make_shift(
+        agency_id=agency_id,
+        start_at=anchor + timedelta(hours=4),  # 12:00-13:00 (gap B->C = 60m, C->D = 60m)
+        duration_hours=1,
+        service_region="ZoneC",
+        agency_settings=settings,
+    )
+
+    cg_id = uuid4()
+    full_avail = [
+        {
+            "id": uuid4(),
+            "start_at": anchor - timedelta(hours=1),
+            "end_at": anchor + timedelta(hours=10),
+            "availability_status": "available",
+        }
+    ]
+    # Duplicate span_a across existing_assignments and adjacent_assignments to verify dedup.
+    cand_b = _make_candidate(
+        shift=shift_b,
+        caregiver_id=cg_id,
+        code="CG-CHAIN",
+        home_region="HomeHub",
+        availability_windows=full_avail,
+        existing_assignments=[span_a, span_d],
+        adjacent_assignments=[span_a],
+    )
+    cand_c = _make_candidate(
+        shift=shift_c,
+        caregiver_id=cg_id,
+        code="CG-CHAIN",
+        home_region="HomeHub",
+        availability_windows=full_avail,
+        existing_assignments=[span_a, span_d],
+        adjacent_assignments=[span_d],
+    )
+
+    # (9) Single-shift compliance (batch_mode=False) still checks direct neighbors strictly.
+    single_b = engine.evaluate_shift(shift=shift_b, candidates=[cand_b], batch_mode=False)
+    single_c = engine.evaluate_shift(shift=shift_c, candidates=[cand_c], batch_mode=False)
+    assert single_b.candidates[0].eligible is False
+    assert single_c.candidates[0].eligible is False
+    assert any(
+        c.rule_code == "SEQUENTIAL_TRAVEL_FEASIBILITY" and c.outcome in ("fail", "unknown")
+        for c in single_b.candidates[0].rule_checks
+    )
+    assert any(
+        c.rule_code == "SEQUENTIAL_TRAVEL_FEASIBILITY" and c.outcome in ("fail", "unknown")
+        for c in single_c.candidates[0].rule_checks
+    )
+
+    # Batch compliance defers sequential travel to joint solver validation.
+    batch_prob_b = SchedulingProblemInput(
+        shift=shift_b,
+        snapshots_by_caregiver={cg_id: cand_b},
+        compliance=engine.evaluate_shift(shift=shift_b, candidates=[cand_b], batch_mode=True),
+    )
+    batch_prob_c = SchedulingProblemInput(
+        shift=shift_c,
+        snapshots_by_caregiver={cg_id: cand_c},
+        compliance=engine.evaluate_shift(shift=shift_c, candidates=[cand_c], batch_mode=True),
+    )
+
+    # (1) & (2) Joint CP-SAT selects BOTH B and C yielding valid A->B->C->D with 0 violations.
+    joint_plan = CPSATScheduler().solve([batch_prob_b, batch_prob_c])
+    assert joint_plan.total_filled_slots == 2
+    assert joint_plan.solver_termination_status in ("OPTIMAL", "FEASIBLE")
+    fixed_nodes = collect_caregiver_fixed_nodes(
+        snapshots=[cand_b, cand_c],
+        default_agency_settings=dict(settings),
+    )
+    assert len(fixed_nodes) == 2
+    assert (
+        count_merged_sequence_violations(
+            fixed_nodes=fixed_nodes,
+            selected_shifts=[shift_b, shift_c],
+        )
+        == 0
+    )
+    joint_metrics = evaluate_plan_metrics(
+        plan=joint_plan,
+        problems=[batch_prob_b, batch_prob_c],
+        retrieval_recall=1.0,
+    )
+    assert joint_metrics.compliance_violations == 0
+
+    # Greedy remains conservative without invalid selections (0 violations across merged sequence).
+    greedy_joint = GreedyScheduler().solve([batch_prob_b, batch_prob_c])
+    greedy_metrics = evaluate_plan_metrics(
+        plan=greedy_joint,
+        problems=[batch_prob_b, batch_prob_c],
+        retrieval_recall=1.0,
+    )
+    assert greedy_metrics.compliance_violations == 0
+
+    # (3) B alone is rejected (direct B->D is unknown/infeasible).
+    for solver in (CPSATScheduler(), GreedyScheduler()):
+        b_only = solver.solve([batch_prob_b])
+        assert b_only.total_filled_slots == 0
+
+    # (4) C alone is rejected (direct A->C is unknown/infeasible).
+    for solver in (CPSATScheduler(), GreedyScheduler()):
+        c_only = solver.solve([batch_prob_c])
+        assert c_only.total_filled_slots == 0
+
+    # (5) & (8) Removing ZoneB->ZoneC (making B->C unknown, fail-closed) rejects filling both.
+    broken_settings = {
+        **settings,
+        "region_distances": {
+            k: v
+            for k, v in dict(settings["region_distances"]).items()
+            if k != "ZoneB->ZoneC"  # type: ignore[arg-type]
+        },
+    }
+    shift_b_brk = replace(shift_b, agency_settings=broken_settings)
+    shift_c_brk = replace(shift_c, agency_settings=broken_settings)
+    prob_b_brk = SchedulingProblemInput(
+        shift=shift_b_brk,
+        snapshots_by_caregiver={cg_id: cand_b},
+        compliance=engine.evaluate_shift(shift=shift_b_brk, candidates=[cand_b], batch_mode=True),
+    )
+    prob_c_brk = SchedulingProblemInput(
+        shift=shift_c_brk,
+        snapshots_by_caregiver={cg_id: cand_c},
+        compliance=engine.evaluate_shift(shift=shift_c_brk, candidates=[cand_c], batch_mode=True),
+    )
+    brk_plan = CPSATScheduler().solve([prob_b_brk, prob_c_brk])
+    assert brk_plan.total_filled_slots == 0
+
+    # (6) Direction reversal (ZoneC first -> ZoneB second, without ZoneC->ZoneB mapping) rejected.
+    shift_c_early = replace(
+        shift_c,
+        shift_id=uuid4(),
+        start_at=shift_b.start_at,
+        end_at=shift_b.end_at,
+    )
+    shift_b_late = replace(
+        shift_b,
+        shift_id=uuid4(),
+        start_at=shift_c.start_at,
+        end_at=shift_c.end_at,
+    )
+    rev_plan = CPSATScheduler().solve(
+        [
+            SchedulingProblemInput(
+                shift=shift_c_early,
+                snapshots_by_caregiver={cg_id: cand_b},
+                compliance=engine.evaluate_shift(
+                    shift=shift_c_early, candidates=[cand_b], batch_mode=True
+                ),
+            ),
+            SchedulingProblemInput(
+                shift=shift_b_late,
+                snapshots_by_caregiver={cg_id: cand_c},
+                compliance=engine.evaluate_shift(
+                    shift=shift_b_late, candidates=[cand_c], batch_mode=True
+                ),
+            ),
+        ]
+    )
+    assert rev_plan.total_filled_slots == 0
+
+    # (7a) Overlap against existing assignment remains rejected in batch_mode=True.
+    shift_b_overlap = replace(shift_b, start_at=span_a.start_at + timedelta(minutes=30))
+    assert (
+        engine.evaluate_shift(shift=shift_b_overlap, candidates=[cand_b], batch_mode=True)
+        .candidates[0]
+        .eligible
+        is False
+    )
+
+    # (7b) Weekly-hour cap remains enforced across existing (120m) + batch shifts.
+    cand_b_cap = replace(cand_b, max_weekly_minutes=180)
+    cand_c_cap = replace(cand_c, max_weekly_minutes=180)
+    cap_plan = CPSATScheduler().solve(
+        [
+            SchedulingProblemInput(
+                shift=shift_b,
+                snapshots_by_caregiver={cg_id: cand_b_cap},
+                compliance=engine.evaluate_shift(
+                    shift=shift_b, candidates=[cand_b_cap], batch_mode=True
+                ),
+            ),
+            SchedulingProblemInput(
+                shift=shift_c,
+                snapshots_by_caregiver={cg_id: cand_c_cap},
+                compliance=engine.evaluate_shift(
+                    shift=shift_c, candidates=[cand_c_cap], batch_mode=True
+                ),
+            ),
+        ]
+    )
+    assert cap_plan.total_filled_slots <= 1
+
+    # (10) Evaluator merged validator flags an invalid partial plan selecting B against D.
+    corrupted_plan = replace(
+        joint_plan,
+        total_filled_slots=1,
+        shift_outcomes={
+            shift_b.shift_id: joint_plan.shift_outcomes[shift_b.shift_id],
+            shift_c.shift_id: replace(
+                joint_plan.shift_outcomes[shift_c.shift_id],
+                filled_slots=0,
+                uncovered_slots=1,
+                status="uncovered",
+                selected_allocations=[],
+            ),
+        },
+    )
+    corrupted_metrics = evaluate_plan_metrics(
+        plan=corrupted_plan,
+        problems=[batch_prob_b, batch_prob_c],
+        retrieval_recall=1.0,
+    )
+    assert corrupted_metrics.compliance_violations >= 1
+
+
+def test_m321_fixed_assignment_between_two_proposed_shifts() -> None:
+    """Verify B_opt -> E_fixed -> C_opt allows both even when B->C direct transfer is unknown."""
+    engine = DeterministicComplianceEngine()
+    agency_id = uuid4()
+    anchor = datetime(2026, 12, 26, 13, 0, tzinfo=UTC)
+    settings: dict[str, object] = {
+        "max_travel_km": 40,
+        "min_transfer_buffer_minutes": 10,
+        "fail_closed_unknown_travel": True,
+        "region_distances": {
+            "HomeHub->ZoneB": {"distance_km": 10, "travel_minutes": 15},
+            "HomeHub->ZoneC": {"distance_km": 10, "travel_minutes": 15},
+            "HomeHub->ZoneE": {"distance_km": 10, "travel_minutes": 15},
+            "ZoneB->ZoneE": {"distance_km": 5, "travel_minutes": 15},
+            "ZoneE->ZoneC": {"distance_km": 5, "travel_minutes": 15},
+            # Notice ZoneB->ZoneC is NOT defined (unknown -> fail-closed).
+        },
+    }
+    span_e = ExistingAssignmentSpan(
+        assignment_id=uuid4(),
+        shift_id=uuid4(),
+        client_id=uuid4(),
+        start_at=anchor + timedelta(hours=2),  # 10:00-11:00
+        end_at=anchor + timedelta(hours=3),
+        status="confirmed",
+        service_region="ZoneE",
+    )
+    shift_b = _make_shift(
+        agency_id=agency_id,
+        start_at=anchor,  # 08:00-09:00
+        duration_hours=1,
+        service_region="ZoneB",
+        agency_settings=settings,
+    )
+    shift_c = _make_shift(
+        agency_id=agency_id,
+        start_at=anchor + timedelta(hours=4),  # 12:00-13:00
+        duration_hours=1,
+        service_region="ZoneC",
+        agency_settings=settings,
+    )
+    cg_id = uuid4()
+    avail = [
+        {
+            "id": uuid4(),
+            "start_at": anchor - timedelta(hours=1),
+            "end_at": anchor + timedelta(hours=8),
+            "availability_status": "available",
+        }
+    ]
+    c_b = _make_candidate(
+        shift=shift_b,
+        caregiver_id=cg_id,
+        home_region="HomeHub",
+        availability_windows=avail,
+        existing_assignments=[span_e],
+    )
+    c_c = _make_candidate(
+        shift=shift_c,
+        caregiver_id=cg_id,
+        home_region="HomeHub",
+        availability_windows=avail,
+        existing_assignments=[span_e],
+    )
+    probs = [
+        SchedulingProblemInput(
+            shift=shift_b,
+            snapshots_by_caregiver={cg_id: c_b},
+            compliance=engine.evaluate_shift(shift=shift_b, candidates=[c_b], batch_mode=True),
+        ),
+        SchedulingProblemInput(
+            shift=shift_c,
+            snapshots_by_caregiver={cg_id: c_c},
+            compliance=engine.evaluate_shift(shift=shift_c, candidates=[c_c], batch_mode=True),
+        ),
+    ]
+    for solver in (CPSATScheduler(), GreedyScheduler()):
+        plan = solver.solve(probs)
+        assert plan.total_filled_slots == 2
+        metrics = evaluate_plan_metrics(plan=plan, problems=probs, retrieval_recall=1.0)
+        assert metrics.compliance_violations == 0
