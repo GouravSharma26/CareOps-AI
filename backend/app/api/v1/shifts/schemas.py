@@ -81,6 +81,7 @@ class ShiftCancelRequest(BaseModel):
     cancel_entire_shift: bool = False
     version: int | None = Field(default=None, ge=1)
     occurred_at: AwareDatetime | None = None
+    trigger_recovery: bool = True
 
 
 class ShiftCancelResponse(BaseModel):
@@ -92,6 +93,9 @@ class ShiftCancelResponse(BaseModel):
     shift_version: int
     cancelled_assignment_ids: list[UUID]
     idempotent_replay: bool
+    workflow_id: UUID | None = None
+    workflow_status: str | None = None
+    recommendation_id: UUID | None = None
 
 
 class ShiftArchiveRequest(BaseModel):

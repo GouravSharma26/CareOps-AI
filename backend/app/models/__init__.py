@@ -13,9 +13,11 @@ from app.models.shift import Shift, ShiftAssignment, ShiftRequirement
 from app.models.shift_event import ShiftEvent
 from app.models.skill import CaregiverSkill, Skill
 from app.models.user import User, UserSession
+from app.models.workflow import AgentExecution, WorkflowEvent, WorkflowRun, WorkflowTask
 
 __all__ = [
     "Agency",
+    "AgentExecution",
     "Base",
     "Caregiver",
     "CaregiverAvailability",
@@ -33,4 +35,7 @@ __all__ = [
     "Skill",
     "User",
     "UserSession",
+    "WorkflowEvent",
+    "WorkflowRun",
+    "WorkflowTask",
 ]

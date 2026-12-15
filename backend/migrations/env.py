@@ -18,6 +18,27 @@ if config.config_file_name is not None:
 
 target_metadata = Base.metadata
 
+_LANGGRAPH_CHECKPOINT_TABLES = frozenset(
+    {
+        "checkpoints",
+        "checkpoint_blobs",
+        "checkpoint_writes",
+        "checkpoint_migrations",
+    }
+)
+
+
+def _include_object(
+    object_: object,
+    name: str | None,
+    type_: str,
+    reflected: bool,
+    compare_to: object,
+) -> bool:
+    """Ignore external LangGraph PostgresSaver checkpoint tables during Alembic checks."""
+    del object_, reflected, compare_to
+    return not (type_ == "table" and name in _LANGGRAPH_CHECKPOINT_TABLES)
+
 
 def _resolve_database_url() -> str:
     override = os.getenv("ALEMBIC_DATABASE_URL") or config.get_main_option("sqlalchemy.url")
@@ -32,6 +53,7 @@ def run_migrations_offline() -> None:
     context.configure(
         url=url,
         target_metadata=target_metadata,
+        include_object=_include_object,
         literal_binds=True,
         compare_type=True,
         compare_server_default=True,
@@ -61,6 +83,7 @@ def run_migrations_online() -> None:
         context.configure(
             connection=connection,
             target_metadata=target_metadata,
+            include_object=_include_object,
             compare_type=True,
             compare_server_default=True,
         )

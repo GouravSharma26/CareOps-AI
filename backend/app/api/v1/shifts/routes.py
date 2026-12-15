@@ -21,7 +21,9 @@ from app.api.v1.shifts.schemas import (
     ShiftPatchRequest,
     ShiftRead,
 )
+from app.infrastructure.config import Settings, get_settings
 from app.observability.logging import correlation_id_ctx
+from app.repositories.workflow_repository import WorkflowRepository
 from app.schemas.shift import (
     ShiftAssignmentCreate,
     ShiftCreate,
@@ -34,6 +36,7 @@ from app.services.auth_service import AuthenticatedPrincipal
 from app.services.cancellation_service import CancellationService
 from app.services.errors import BadRequestError
 from app.services.operational_service import OperationalService
+from app.services.workflow_service import WorkflowService
 
 router = APIRouter(prefix="/shifts", tags=["shifts"])
 
@@ -173,6 +176,7 @@ def cancel_shift(
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     principal: AuthenticatedPrincipal = Depends(require_roles("admin", "coordinator")),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> ShiftCancelResponse:
     """Record an idempotent caregiver or shift cancellation inside one transaction."""
     if idempotency_key is None or not idempotency_key.strip():
@@ -191,6 +195,34 @@ def cancel_shift(
         occurred_at=payload.occurred_at,
         correlation_id=correlation_id_ctx.get(),
     )
+
+    workflow_id: UUID | None = None
+    workflow_status: str | None = None
+    recommendation_id: UUID | None = None
+    event_uuid = UUID(str(outcome.event["id"]))
+    if payload.trigger_recovery:
+        if outcome.idempotent_replay:
+            existing_wf = WorkflowRepository(db).get_by_trigger_event_id(
+                agency_id=principal.agency_id,
+                trigger_event_id=event_uuid,
+            )
+            if existing_wf is not None:
+                workflow_id = existing_wf.id
+                workflow_status = existing_wf.status
+                recommendation_id = existing_wf.recommendation_id
+        else:
+            trace = WorkflowService(db, settings=settings).trigger_recovery_for_cancellation(
+                agency_id=principal.agency_id,
+                shift_id=shift_id,
+                event_id=event_uuid,
+                actor_id=f"user:{principal.user_id}",
+                correlation_id=correlation_id_ctx.get(),
+                reason=payload.reason,
+            )
+            workflow_id = trace.workflow.id
+            workflow_status = trace.workflow.status
+            recommendation_id = trace.workflow.recommendation_id
+
     return ShiftCancelResponse(
         event=ShiftEventRead.model_validate(outcome.event),
         shift_id=outcome.shift_id,
@@ -198,6 +230,9 @@ def cancel_shift(
         shift_version=outcome.shift_version,
         cancelled_assignment_ids=outcome.cancelled_assignment_ids,
         idempotent_replay=outcome.idempotent_replay,
+        workflow_id=workflow_id,
+        workflow_status=workflow_status,
+        recommendation_id=recommendation_id,
     )
 
 

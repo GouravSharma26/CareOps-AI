@@ -159,4 +159,15 @@ Record significant decisions here. Each ADR should include: context, options, de
 **Status:** Accepted (Milestone 3.2.1)
 **Date:** 2026-12-15
 
+## ADR-019 — Milestone 4 LangGraph Shift-Recovery Orchestration, Bounded Agents, & PostgresSaver Checkpointing
+**Context:** Milestone 4 requires turning shift cancellations into an observable, resumable multi-agent LangGraph workflow spanning Shift Monitor, Caregiver Matching, Compliance, and Scheduling Optimizer without allowing any agent to bypass deterministic hard compliance or auto-confirm `shift_assignments`.
+**Options:**
+1. Ad-hoc imperative service pipeline with in-memory JSON state blobs and no LangGraph checkpointer.
+2. Add `langgraph` and `langgraph-checkpoint-postgres` (`PostgresSaver`), model durable application metadata in migration `0008` (`workflows`, `workflow_tasks`, `agent_executions`, `workflow_events`), isolate Alembic schema diffing from LangGraph's `checkpoints` tables via `env.py` `include_object`, keep `ShiftMonitorAgent` deterministic-first with optional `LLMGateway` enrichment + deterministic fallback, wrap Milestone 3 services behind `BoundedSchedulingToolset`, execute each graph node with per-step commits (avoiding snapshot rollbacks across `SchedulingService.generate_shift_recommendation` locks and preventing self-deadlock on `PostgresSaver.setup()` `CREATE INDEX CONCURRENTLY`), and wire `POST /shifts/{id}/cancel` (`trigger_recovery=True`) to idempotently run and return workflow + proposal traces.
+**Decision:** Implement Option 2 cleanly on top of Milestone 3.2.1 without altering `0001`–`0007` or Neon.
+**Rationale:** Provides durable PostgreSQL LangGraph checkpoints (`checkpoints` table + `checkpoint_count`) enabling crash recovery (`resume_from_checkpoint`), preserves full agency isolation and append-only audit trails across `WorkflowTask`/`AgentExecution`/`WorkflowEvent`, keeps `LLM_PROVIDER=fake` and zero paid billing dependencies in CI, and upholds proposal-only invariants until Milestone 6 human approval.
+**Consequences:** `PostgresSaver.setup()` is guarded by a thread lock, skips automatic DDL on SSL/Neon endpoints, and runs only after closing open caller transactions; simulated offer delivery/response interpretation (Milestone 5) and human approval assignment confirmation (Milestone 6) remain deferred to their respective milestones.
+**Status:** Accepted (Milestone 4)
+**Date:** 2026-12-15
+
 Add future ADRs; do not silently change these decisions.

@@ -42,13 +42,11 @@ Acceptance: unit + PostgreSQL API integration tests, OpenAPI contract checks, an
 - Additive migration `0005_add_scheduling_recommendations_and_cred_reqs`, explainable `SchedulingRecommendation` proposals (never auto-confirming assignments), and REST endpoints (`/shifts/{id}/candidates`, `/shifts/{id}/credential-requirements`, `/shifts/{id}/recommendations`, `/scheduling/optimize-batch`, `/scheduling/benchmark`).
 Acceptance: unit compliance/solver tests, PostgreSQL `0005` integration tests, and paired Greedy vs OR-Tools benchmarks pass.
 
-## Milestone 4 — First LangGraph workflow
-- Shift Monitor.
-- Matching.
-- Compliance.
-- Optimizer.
-- Persistent checkpoint.
-Acceptance: cancellation produces proposal and trace.
+## Milestone 4 — First LangGraph workflow (Completed)
+- Bounded toolset (`BoundedSchedulingToolset`) & registered agent contracts (`ShiftMonitorAgent`, `CaregiverMatchingAgent`, `ComplianceAgent`, `SchedulingOptimizationAgent`).
+- Persistent LangGraph `StateGraph` (`shift_monitor -> [END | caregiver_matching -> compliance -> scheduling_optimizer] -> END`) backed by PostgreSQL `PostgresSaver` checkpointer (`checkpoints` tables).
+- Migration `0008_add_workflow_runs_and_agent_traces` (`workflows`, `workflow_tasks`, `agent_executions`, `workflow_events`), `WorkflowService` idempotency + crash resumption, `POST /shifts/{id}/cancel` workflow integration (proposal-only, zero auto-assignments), and `/workflows/*` & `/agents/*` REST APIs.
+Acceptance: cancellation produces proposal and trace (unit + PostgreSQL integration verified).
 
 ## Milestone 5 — Communication simulator
 - Offer drafting.

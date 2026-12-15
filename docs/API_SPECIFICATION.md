@@ -202,3 +202,16 @@ All endpoints require an authenticated operator session and enforce caller `agen
 - Add tests for permissions, tenant scoping, idempotency, pagination, invalid transitions, stale approval, and conflict handling.
 - Generate and inspect OpenAPI docs.
 - Avoid leaking raw exception details to clients.
+
+## 14. Implemented Milestone 4 Workflow & Agent Endpoints (`/api/v1`)
+
+All endpoints require an authenticated operator session and enforce caller `agency_id` scoping (`404` on cross-tenant resources):
+
+- `POST /api/v1/shifts/{shift_id}/cancel`: extended cleanly with `trigger_recovery: bool = True` on `ShiftCancelRequest` and optional `workflow_id`, `workflow_status`, and `recommendation_id` on `ShiftCancelResponse`. Recording a cancellation automatically triggers (and idempotently replays by `trigger_event_id`) the LangGraph Shift Recovery workflow, producing an explainable proposal snapshot without creating or confirming `ShiftAssignment` rows.
+- `POST /api/v1/workflows/shift-recovery` (roles: `admin`, `coordinator`; optional `Idempotency-Key` header): explicitly runs a LangGraph Shift Recovery workflow (`ShiftMonitorAgent -> CaregiverMatchingAgent -> ComplianceAgent -> SchedulingOptimizationAgent`) with persistent PostgreSQL checkpointing (`201 Created`).
+- `GET /api/v1/workflows?status=&shift_id=&limit=20&offset=0` (roles: `admin`, `coordinator`, `researcher`): lists paginated agency-scoped `WorkflowRun` records.
+- `GET /api/v1/workflows/{workflow_id}` (roles: `admin`, `coordinator`, `researcher`): fetches single `WorkflowRun` state.
+- `GET /api/v1/workflows/{workflow_id}/trace` (roles: `admin`, `coordinator`, `researcher`): returns full workflow run, node tasks, bounded agent executions (`input_hash`, `output_json`, provider/model metadata, latency), chronological events, and LangGraph `PostgresSaver` checkpoint metadata (`checkpoint_count`, `latest_checkpoint_id`).
+- `GET /api/v1/workflows/{workflow_id}/events?limit=100&offset=0` (roles: `admin`, `coordinator`, `researcher`): lists paginated chronological `WorkflowEvent` records.
+- `GET /api/v1/agents` (roles: `admin`, `coordinator`, `researcher`): returns static bounded contracts (`allowed_tools`, `forbidden_actions`, `uses_llm`, `timeout_seconds`, `max_retries`) for registered agents.
+- `GET /api/v1/agents/{agent_id}/executions?limit=20&offset=0` (roles: `admin`, `coordinator`, `researcher`): lists agency-scoped execution audit traces for a registered agent (`404` on unknown `agent_id`).
