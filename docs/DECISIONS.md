@@ -115,4 +115,15 @@ Record significant decisions here. Each ADR should include: context, options, de
 **Status:** Accepted (Milestone 2.1)
 **Date:** 2026-12-14
 
+## ADR-015 — Milestone 3 Deterministic Scheduling Intelligence, Fail-Closed Compliance, & OR-Tools CP-SAT Proposal Engine
+**Context:** Milestone 3 requires deterministic caregiver candidate retrieval, strict policy/credential/availability/overlap/hour validation, exact multi-shift optimization via Google OR-Tools CP-SAT, explainable coordinator proposals, and a Greedy baseline benchmark—without hard-coding agent LLM guesses or auto-confirming `shift_assignments`.
+**Options:**
+1. Heuristic-only greedy scoring or allowing LLM prompts to rank/approve candidates directly without hard CP-SAT guarantees.
+2. Separate `CandidateRetrievalEngine` (PostgreSQL pre-filtering + 100%-recall verification), `DeterministicComplianceEngine` (8 hard rules returning explicit `RuleCheckResult` outcomes `pass`/`fail`/`unknown` where `unknown` always rejects eligibility), integer-scaled `CPSATScheduler` (`ortools>=9.11,<10.0`) enforcing coverage, batch interval non-overlap, and agency-timezone Mon–Sun weekly caps jointly with `GreedyScheduler` baseline, and forward migration `0005_add_scheduling_recommendations_and_cred_reqs` (`shift_credential_requirements`, `scheduling_recommendations`).
+**Decision:** Implement Option 2 (`docs/SCHEDULING_INTELLIGENCE_SPEC.md`) behind agency-scoped `/api/v1` endpoints (`SchedulingService`), persisting recommendations solely as coordinator-reviewable snapshots (`proposed`/`partial`/`infeasible`/`superseded`).
+**Rationale:** Hard compliance invariants can never be relaxed to raise optimization scores, missing/unverified records fail closed deterministically, integer CP-SAT modeling produces exact reproducible global optima and clear trade-off/uncovered explanations, and `shift_assignments` remains protected until explicit human approval (Milestone 6).
+**Consequences:** Synthetic region travel uses a deterministic inter-region matrix until real geocoding/routing is approved; multi-shift batch optimization does not yet auto-mutate `shift_assignments` and will connect to LangGraph orchestration and human approval queues in Milestones 4–6.
+**Status:** Accepted (Milestone 3)
+**Date:** 2026-12-14
+
 Add future ADRs; do not silently change these decisions.

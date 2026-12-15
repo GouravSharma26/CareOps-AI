@@ -35,12 +35,12 @@ Acceptance: direct SQL and ORM `UPDATE`/`DELETE` on `shift_events` fail at the P
 - Delivered agency-scoped REST modules (`/auth`, `/users`, `/agencies/me`, `/clients`, `/caregivers`, `/skills`, `/caregivers/{id}/credentials`, `/caregivers/{id}/availability`, `/availability/{id}`, `/shifts`, `/shifts/{id}/cancel`, `/shifts/{id}/archive`, `/shifts/{id}/events`, `/events/{id}`) with optimistic concurrency (`409`), `Idempotency-Key` concurrency/conflict safety, and a minimal React auth shell.
 Acceptance: unit + PostgreSQL API integration tests, OpenAPI contract checks, and frontend Vitest/build checks pass.
 
-## Milestone 3 — Deterministic recovery services
-- Candidate retrieval.
-- Compliance engine.
-- OR-Tools optimization.
-- Proposal schema and evidence.
-Acceptance: reproducible candidate and solver tests.
+## Milestone 3 — Deterministic recovery services (Completed)
+- Candidate retrieval (`CandidateRetrievalEngine`) with agency isolation, skill/region pre-filtering, and measured 100% recall against exhaustive DB scans.
+- Deterministic 8-rule compliance engine (`DeterministicComplianceEngine`) enforcing strict fail-closed `unknown` semantics for missing/unverified credentials, missing availability, and unmapped regions (`docs/SCHEDULING_INTELLIGENCE_SPEC.md`).
+- Google OR-Tools CP-SAT single-shift and joint multi-shift optimizer (`CPSATScheduler`) + reproducible `GreedyScheduler` baseline.
+- Additive migration `0005_add_scheduling_recommendations_and_cred_reqs`, explainable `SchedulingRecommendation` proposals (never auto-confirming assignments), and REST endpoints (`/shifts/{id}/candidates`, `/shifts/{id}/credential-requirements`, `/shifts/{id}/recommendations`, `/scheduling/optimize-batch`, `/scheduling/benchmark`).
+Acceptance: unit compliance/solver tests, PostgreSQL `0005` integration tests, and paired Greedy vs OR-Tools benchmarks pass.
 
 ## Milestone 4 — First LangGraph workflow
 - Shift Monitor.

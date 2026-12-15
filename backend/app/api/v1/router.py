@@ -11,6 +11,7 @@ from app.api.v1.clients.routes import router as clients_router
 from app.api.v1.credentials.routes import router as credentials_router
 from app.api.v1.events.routes import router as events_router
 from app.api.v1.health import router as health_router
+from app.api.v1.scheduling.routes import router as scheduling_router
 from app.api.v1.shifts.routes import router as shifts_router
 from app.api.v1.skills.routes import router as skills_router
 
@@ -25,4 +26,5 @@ api_router.include_router(skills_router)
 api_router.include_router(credentials_router)
 api_router.include_router(availability_router)
 api_router.include_router(shifts_router)
+api_router.include_router(scheduling_router)
 api_router.include_router(events_router)

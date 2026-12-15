@@ -178,6 +178,17 @@ Approval payload must include an optional reviewer note and expected proposal ve
 - `IDEMPOTENCY_CONFLICT` (`409`)
 - `STALE_PROPOSAL`
 - `OFFER_EXPIRED`
+
+## 13. Implemented Milestone 3 Scheduling Intelligence endpoints (`/api/v1`)
+
+All endpoints require an authenticated operator session and enforce caller `agency_id` scoping (`404` on cross-tenant resources):
+
+- `GET /api/v1/shifts/{shift_id}/candidates?include_ineligible=true` (roles: `admin`, `coordinator`, `researcher`): runs `CandidateRetrievalEngine` and the 8-rule `DeterministicComplianceEngine`, returning per-candidate `rule_checks` (`pass`/`fail`/`unknown` + `evidence_ref`), rejection/unknown reasons, travel estimates, weekly minute projections, and uncovered-shift explanations.
+- `POST /api/v1/shifts/{shift_id}/credential-requirements` (roles: `admin`, `coordinator`): attaches a mandatory or optional credential policy (`ShiftCredentialRequirement`) to the shift (`201 Created`, `409` on duplicates).
+- `POST /api/v1/shifts/{shift_id}/recommendations` (roles: `admin`, `coordinator`): executes compliance + selected solver (`ortools_cpsat` or `greedy_baseline`), optionally supersedes prior unreviewed proposals and persists a `SchedulingRecommendation` snapshot (`201 Created`). Never auto-confirms `shift_assignments`.
+- `GET /api/v1/shifts/{shift_id}/recommendations?limit=20&offset=0` (roles: `admin`, `coordinator`, `researcher`): lists paginated historical recommendations for the shift.
+- `POST /api/v1/scheduling/optimize-batch` (roles: `admin`, `coordinator`): jointly optimizes multiple uncovered agency shifts respecting shared caregiver batch non-overlap and joint weekly hour caps (`persist=true` writes per-shift `SchedulingRecommendation` records with a shared `batch_run_id`).
+- `POST /api/v1/scheduling/benchmark` (roles: `admin`, `coordinator`, `researcher`): runs a paired `GreedyScheduler` vs `CPSATScheduler` benchmark across currently open shifts in the caller's agency and returns coverage, compliance violations, travel, overtime, fairness, continuity, runtime, and retrieval recall metrics.
 - `NO_ELIGIBLE_CANDIDATES`
 - `WORKFLOW_NOT_RESUMABLE`
 - `RATE_LIMITED` (`429`)

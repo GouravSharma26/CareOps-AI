@@ -1,0 +1,571 @@
+"""Google OR-Tools CP-SAT scheduling optimizer and shared plan contracts."""
+
+from collections import defaultdict
+from dataclasses import dataclass, field
+from time import perf_counter
+from typing import Literal
+from uuid import UUID
+
+from ortools.sat.python import cp_model
+
+from app.domain.scheduling.compliance import _resolve_soft_overtime_threshold
+from app.domain.scheduling.retrieval import compute_agency_week_bounds
+from app.domain.scheduling.types import (
+    CandidateComplianceResult,
+    CaregiverCandidateSnapshot,
+    ShiftComplianceSummary,
+    ShiftSchedulingContext,
+    SolverMode,
+)
+
+PlanStatus = Literal["optimal", "feasible", "partial", "infeasible"]
+
+_URGENCY_MULTIPLIER: dict[str, int] = {
+    "low": 1,
+    "medium": 2,
+    "high": 4,
+    "critical": 8,
+}
+
+
+@dataclass(frozen=True)
+class SolverWeights:
+    """Integer objective weights and solver execution bounds."""
+
+    uncovered_weight: int = 1_000_000
+    travel_weight: int = 100
+    overtime_weight: int = 10
+    fairness_weight: int = 2
+    preference_weight: int = 15
+    continuity_weight: int = 500
+    skill_weight: int = 100
+    max_time_seconds: float = 5.0
+
+
+@dataclass(frozen=True)
+class ObjectiveBreakdown:
+    """Decomposed integer objective components for explainability and evaluation."""
+
+    total_objective: int
+    uncovered_cost: int
+    travel_cost: int
+    overtime_cost: int
+    fairness_cost: int
+    preference_bonus: int
+    continuity_bonus: int
+    skill_bonus: int
+    max_utilization_bp: int
+
+
+@dataclass(frozen=True)
+class ShiftCandidateAllocation:
+    """Single selected or alternative caregiver evaluation with trade-off notes."""
+
+    caregiver_id: UUID
+    synthetic_code: str
+    display_name: str
+    home_region: str
+    selected: bool
+    marginal_cost: int
+    travel_km: int
+    travel_minutes: int
+    existing_week_minutes: int
+    projected_week_minutes: int
+    max_weekly_minutes: int
+    soft_overtime_minutes: int
+    preference_score: int
+    continuity_visits: int
+    skill_bonus: int
+    trade_off_summary: str
+
+
+@dataclass(frozen=True)
+class ShiftOptimizationOutcome:
+    """Per-shift assignment selection, alternatives, and uncovered diagnosis."""
+
+    shift_id: UUID
+    external_ref: str
+    urgency: str
+    required_slots: int
+    filled_slots: int
+    uncovered_slots: int
+    status: Literal["proposed", "partial", "infeasible"]
+    selected_allocations: list[ShiftCandidateAllocation]
+    ranked_alternatives: list[ShiftCandidateAllocation]
+    uncovered_explanation: str | None
+    rejected_by_rule: dict[str, int]
+    unknown_by_rule: dict[str, int]
+
+
+@dataclass(frozen=True)
+class OptimizationPlan:
+    """Complete solver output across one or more shifts."""
+
+    solver_mode: SolverMode
+    solver_status: PlanStatus
+    runtime_ms: float
+    total_required_slots: int
+    total_filled_slots: int
+    objective_breakdown: ObjectiveBreakdown
+    shift_outcomes: dict[UUID, ShiftOptimizationOutcome] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class SchedulingProblemInput:
+    """Paired shift context, snapshots, and deterministic compliance evaluation."""
+
+    shift: ShiftSchedulingContext
+    snapshots_by_caregiver: dict[UUID, CaregiverCandidateSnapshot]
+    compliance: ShiftComplianceSummary
+
+
+class CPSATScheduler:
+    """Exact deterministic multi-shift optimizer using Google OR-Tools CP-SAT."""
+
+    def __init__(self, weights: SolverWeights | None = None) -> None:
+        self._weights = weights or SolverWeights()
+
+    def solve(self, problems: list[SchedulingProblemInput]) -> OptimizationPlan:
+        """Solve single-shift or joint multi-shift recovery optimization."""
+        t0 = perf_counter()
+        if not problems:
+            return OptimizationPlan(
+                solver_mode="ortools_cpsat",
+                solver_status="optimal",
+                runtime_ms=0.0,
+                total_required_slots=0,
+                total_filled_slots=0,
+                objective_breakdown=ObjectiveBreakdown(0, 0, 0, 0, 0, 0, 0, 0, 0),
+                shift_outcomes={},
+            )
+
+        model = cp_model.CpModel()
+        w = self._weights
+
+        x_vars: dict[tuple[UUID, UUID], cp_model.IntVar] = {}
+        u_vars: dict[UUID, cp_model.IntVar] = {}
+        comp_lookup: dict[tuple[UUID, UUID], CandidateComplianceResult] = {}
+        prob_by_shift = {p.shift.shift_id: p for p in problems}
+
+        # Track participation by (caregiver_id, week_key)
+        cg_week_shifts: dict[tuple[UUID, str], list[tuple[UUID, int, int, int]]] = defaultdict(list)
+        eligible_by_shift: dict[UUID, list[CandidateComplianceResult]] = {}
+
+        for s_idx, prob in enumerate(problems):
+            shift = prob.shift
+            eligible = [c for c in prob.compliance.candidates if c.eligible]
+            eligible_by_shift[shift.shift_id] = eligible
+
+            u_var = model.new_int_var(0, shift.remaining_slots, f"uncovered_{s_idx}")
+            u_vars[shift.shift_id] = u_var
+
+            week_key = compute_agency_week_bounds(
+                reference_utc=shift.start_at,
+                agency_timezone=shift.agency_timezone,
+            )[0].isoformat()
+
+            shift_vars: list[cp_model.IntVar] = []
+            for g_idx, cand in enumerate(eligible):
+                var = model.new_bool_var(f"x_{s_idx}_{g_idx}")
+                x_vars[(shift.shift_id, cand.caregiver_id)] = var
+                comp_lookup[(shift.shift_id, cand.caregiver_id)] = cand
+                shift_vars.append(var)
+
+                snap = prob.snapshots_by_caregiver[cand.caregiver_id]
+                soft_thresh = _resolve_soft_overtime_threshold(shift, snap)
+                cg_week_shifts[(cand.caregiver_id, week_key)].append(
+                    (
+                        shift.shift_id,
+                        cand.existing_week_minutes,
+                        cand.max_weekly_minutes,
+                        soft_thresh,
+                    )
+                )
+
+            # Hard constraint 1: Demand & uncovered slack balance
+            model.add(sum(shift_vars) + u_var == shift.remaining_slots)
+
+        # Hard constraint 2: Batch interval non-overlap for shared caregivers across shifts
+        for i in range(len(problems)):
+            s1 = problems[i].shift
+            for j in range(i + 1, len(problems)):
+                s2 = problems[j].shift
+                if not (s1.end_at > s2.start_at and s1.start_at < s2.end_at):
+                    continue
+                for cand in eligible_by_shift[s1.shift_id]:
+                    v1 = x_vars.get((s1.shift_id, cand.caregiver_id))
+                    v2 = x_vars.get((s2.shift_id, cand.caregiver_id))
+                    if v1 is not None and v2 is not None:
+                        model.add(v1 + v2 <= 1)
+
+        # Hard constraint 3: Weekly working-hour limit + Soft overtime & Fairness peak utilization
+        overtime_vars: list[cp_model.IntVar] = []
+        max_util_bp = model.new_int_var(0, 10_000, "max_utilization_bp")
+
+        for wk_idx, ((cg_id, _week_key), entries) in enumerate(sorted(cg_week_shifts.items())):
+            existing_mins = entries[0][1]
+            max_weekly_mins = entries[0][2]
+            soft_threshold = entries[0][3]
+
+            added_terms = [
+                prob_by_shift[sid].shift.duration_minutes * x_vars[(sid, cg_id)]
+                for sid, _ex, _mx, _st in entries
+            ]
+            total_mins = existing_mins + sum(added_terms)
+            model.add(total_mins <= max_weekly_mins)
+
+            ot_var = model.new_int_var(0, max(0, max_weekly_mins), f"ot_{wk_idx}")
+            model.add(ot_var >= total_mins - soft_threshold)
+            overtime_vars.append(ot_var)
+
+            if max_weekly_mins > 0:
+                model.add(max_util_bp * max_weekly_mins >= 10_000 * total_mins)
+
+        # Linear objective terms
+        uncovered_expr = sum(
+            w.uncovered_weight
+            * _URGENCY_MULTIPLIER.get(prob.shift.urgency, 2)
+            * u_vars[prob.shift.shift_id]
+            for prob in problems
+        )
+        travel_expr = sum(
+            w.travel_weight * (cand.travel_km or 0) * var
+            for (_sid, _gid), var in x_vars.items()
+            for cand in [comp_lookup[(_sid, _gid)]]
+        )
+        overtime_expr = w.overtime_weight * sum(overtime_vars) if overtime_vars else 0
+        fairness_expr = w.fairness_weight * max_util_bp if cg_week_shifts else 0
+        pref_bonus_expr = sum(
+            w.preference_weight * cand.preference_score * var
+            for (_sid, _gid), var in x_vars.items()
+            for cand in [comp_lookup[(_sid, _gid)]]
+        )
+        continuity_bonus_expr = sum(
+            w.continuity_weight * min(5, cand.continuity_visits) * var
+            for (_sid, _gid), var in x_vars.items()
+            for cand in [comp_lookup[(_sid, _gid)]]
+        )
+        skill_bonus_expr = sum(
+            w.skill_weight * cand.skill_bonus * var
+            for (_sid, _gid), var in x_vars.items()
+            for cand in [comp_lookup[(_sid, _gid)]]
+        )
+
+        model.minimize(
+            uncovered_expr
+            + travel_expr
+            + overtime_expr
+            + fairness_expr
+            - pref_bonus_expr
+            - continuity_bonus_expr
+            - skill_bonus_expr
+        )
+
+        solver = cp_model.CpSolver()
+        solver.parameters.max_time_in_seconds = w.max_time_seconds
+        solver.parameters.num_search_workers = 1
+        raw_status = solver.solve(model)
+        runtime_ms = (perf_counter() - t0) * 1000.0
+
+        if raw_status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            return _build_infeasible_plan(
+                solver_mode="ortools_cpsat",
+                problems=problems,
+                runtime_ms=runtime_ms,
+                weights=w,
+            )
+
+        selected_pairs = {pair for pair, var in x_vars.items() if int(solver.value(var)) == 1}
+        return _assemble_plan(
+            solver_mode="ortools_cpsat",
+            solver_raw_optimal=(raw_status == cp_model.OPTIMAL),
+            problems=problems,
+            selected_pairs=selected_pairs,
+            runtime_ms=runtime_ms,
+            weights=w,
+            max_util_override=int(solver.value(max_util_bp)) if cg_week_shifts else 0,
+        )
+
+
+def compute_candidate_marginal_cost(
+    *,
+    cand: CandidateComplianceResult,
+    weights: SolverWeights,
+) -> int:
+    """Compute single-candidate soft cost using identical objective weights."""
+    travel = weights.travel_weight * (cand.travel_km or 0)
+    overtime = weights.overtime_weight * cand.soft_overtime_minutes
+    pref = weights.preference_weight * cand.preference_score
+    continuity = weights.continuity_weight * min(5, cand.continuity_visits)
+    skill = weights.skill_weight * cand.skill_bonus
+    return travel + overtime - pref - continuity - skill
+
+
+def _build_trade_off_summary(
+    *,
+    cand: CandidateComplianceResult,
+    baseline: CandidateComplianceResult | None,
+    selected: bool,
+) -> str:
+    if selected:
+        parts = [
+            f"{cand.travel_km or 0} km travel",
+            f"{cand.continuity_visits} prior client visit(s)",
+            f"{cand.projected_week_minutes}/{cand.max_weekly_minutes} min/wk projected",
+        ]
+        if cand.preference_score > 0:
+            parts.append("preferred availability")
+        return "Selected optimal match (" + ", ".join(parts) + ")"
+
+    if baseline is None:
+        return (
+            f"Candidate ({cand.travel_km or 0} km travel, "
+            f"{cand.projected_week_minutes}/{cand.max_weekly_minutes} min/wk)"
+        )
+
+    diffs: list[str] = []
+    travel_delta = (cand.travel_km or 0) - (baseline.travel_km or 0)
+    if travel_delta != 0:
+        sign = "+" if travel_delta > 0 else ""
+        diffs.append(f"{sign}{travel_delta} km travel")
+    cont_delta = cand.continuity_visits - baseline.continuity_visits
+    if cont_delta != 0:
+        sign = "+" if cont_delta > 0 else ""
+        diffs.append(f"{sign}{cont_delta} continuity visit(s)")
+    load_delta = cand.projected_week_minutes - baseline.projected_week_minutes
+    if load_delta != 0:
+        sign = "+" if load_delta > 0 else ""
+        diffs.append(f"{sign}{load_delta} min weekly load")
+    if cand.preference_score > baseline.preference_score:
+        diffs.append("preferred window")
+    elif cand.preference_score < baseline.preference_score:
+        diffs.append("non-preferred window")
+    return "vs top choice: " + (", ".join(diffs) if diffs else "equivalent soft metrics")
+
+
+def _assemble_plan(
+    *,
+    solver_mode: SolverMode,
+    solver_raw_optimal: bool,
+    problems: list[SchedulingProblemInput],
+    selected_pairs: set[tuple[UUID, UUID]],
+    runtime_ms: float,
+    weights: SolverWeights,
+    max_util_override: int | None = None,
+) -> OptimizationPlan:
+    shift_outcomes: dict[UUID, ShiftOptimizationOutcome] = {}
+    total_required = 0
+    total_filled = 0
+
+    uncovered_cost = 0
+    travel_cost = 0
+    overtime_cost = 0
+    preference_bonus = 0
+    continuity_bonus = 0
+    skill_bonus = 0
+    max_util_bp = max_util_override or 0
+
+    # Track post-allocation weekly minutes per (caregiver, week) for overtime & fairness
+    cg_week_totals: dict[tuple[UUID, str], tuple[int, int, int]] = {}
+    for prob in problems:
+        week_key = compute_agency_week_bounds(
+            reference_utc=prob.shift.start_at,
+            agency_timezone=prob.shift.agency_timezone,
+        )[0].isoformat()
+        for cand in prob.compliance.candidates:
+            if not cand.eligible:
+                continue
+            key = (cand.caregiver_id, week_key)
+            if key not in cg_week_totals:
+                snap = prob.snapshots_by_caregiver[cand.caregiver_id]
+                thresh = _resolve_soft_overtime_threshold(prob.shift, snap)
+                cg_week_totals[key] = (cand.existing_week_minutes, cand.max_weekly_minutes, thresh)
+            if (prob.shift.shift_id, cand.caregiver_id) in selected_pairs:
+                cur_m, cap_m, th_m = cg_week_totals[key]
+                cg_week_totals[key] = (cur_m + prob.shift.duration_minutes, cap_m, th_m)
+
+    for total_m, cap_m, th_m in cg_week_totals.values():
+        overtime_cost += weights.overtime_weight * max(0, total_m - th_m)
+        if max_util_override is None and cap_m > 0:
+            util_bp = (10_000 * total_m + cap_m - 1) // cap_m
+            max_util_bp = max(max_util_bp, util_bp)
+
+    for prob in problems:
+        shift = prob.shift
+        total_required += shift.remaining_slots
+        eligible = [c for c in prob.compliance.candidates if c.eligible]
+
+        selected_cands = [c for c in eligible if (shift.shift_id, c.caregiver_id) in selected_pairs]
+        selected_cands.sort(
+            key=lambda c: (
+                compute_candidate_marginal_cost(cand=c, weights=weights),
+                c.synthetic_code,
+            )
+        )
+        primary_cand = selected_cands[0] if selected_cands else None
+
+        unselected_cands = [
+            c for c in eligible if (shift.shift_id, c.caregiver_id) not in selected_pairs
+        ]
+        unselected_cands.sort(
+            key=lambda c: (
+                compute_candidate_marginal_cost(cand=c, weights=weights),
+                c.synthetic_code,
+            )
+        )
+
+        selected_allocs: list[ShiftCandidateAllocation] = []
+        for cand in selected_cands:
+            travel_cost += weights.travel_weight * (cand.travel_km or 0)
+            preference_bonus += weights.preference_weight * cand.preference_score
+            continuity_bonus += weights.continuity_weight * min(5, cand.continuity_visits)
+            skill_bonus += weights.skill_weight * cand.skill_bonus
+            selected_allocs.append(
+                _to_allocation(
+                    cand=cand,
+                    selected=True,
+                    baseline=primary_cand,
+                    weights=weights,
+                )
+            )
+
+        ranked_alts = list(selected_allocs)
+        for cand in unselected_cands:
+            ranked_alts.append(
+                _to_allocation(
+                    cand=cand,
+                    selected=False,
+                    baseline=primary_cand,
+                    weights=weights,
+                )
+            )
+
+        filled = len(selected_allocs)
+        uncovered = max(0, shift.remaining_slots - filled)
+        total_filled += filled
+        uncovered_cost += (
+            weights.uncovered_weight * _URGENCY_MULTIPLIER.get(shift.urgency, 2) * uncovered
+        )
+
+        if filled == shift.remaining_slots:
+            outcome_status: Literal["proposed", "partial", "infeasible"] = "proposed"
+        elif filled > 0:
+            outcome_status = "partial"
+        else:
+            outcome_status = "infeasible"
+
+        explanation = prob.compliance.uncovered_explanation
+        if outcome_status == "infeasible" and explanation is None:
+            explanation = (
+                "No feasible assignment available under joint overlap or weekly working-hour "
+                "limits."
+            )
+        elif outcome_status == "partial" and explanation is None:
+            explanation = (
+                f"Partially covered {filled} of {shift.remaining_slots} slot(s) "
+                "due to shared schedule/hour capacity limits."
+            )
+
+        shift_outcomes[shift.shift_id] = ShiftOptimizationOutcome(
+            shift_id=shift.shift_id,
+            external_ref=shift.external_ref,
+            urgency=shift.urgency,
+            required_slots=shift.remaining_slots,
+            filled_slots=filled,
+            uncovered_slots=uncovered,
+            status=outcome_status,
+            selected_allocations=selected_allocs,
+            ranked_alternatives=ranked_alts,
+            uncovered_explanation=explanation,
+            rejected_by_rule=dict(prob.compliance.rejected_by_rule),
+            unknown_by_rule=dict(prob.compliance.unknown_by_rule),
+        )
+
+    fairness_cost = weights.fairness_weight * max_util_bp if cg_week_totals else 0
+    total_objective = (
+        uncovered_cost
+        + travel_cost
+        + overtime_cost
+        + fairness_cost
+        - preference_bonus
+        - continuity_bonus
+        - skill_bonus
+    )
+
+    if total_filled == 0 and total_required > 0:
+        plan_status: PlanStatus = "infeasible"
+    elif total_filled < total_required:
+        plan_status = "partial"
+    elif solver_raw_optimal:
+        plan_status = "optimal"
+    else:
+        plan_status = "feasible"
+
+    return OptimizationPlan(
+        solver_mode=solver_mode,
+        solver_status=plan_status,
+        runtime_ms=runtime_ms,
+        total_required_slots=total_required,
+        total_filled_slots=total_filled,
+        objective_breakdown=ObjectiveBreakdown(
+            total_objective=total_objective,
+            uncovered_cost=uncovered_cost,
+            travel_cost=travel_cost,
+            overtime_cost=overtime_cost,
+            fairness_cost=fairness_cost,
+            preference_bonus=preference_bonus,
+            continuity_bonus=continuity_bonus,
+            skill_bonus=skill_bonus,
+            max_utilization_bp=max_util_bp,
+        ),
+        shift_outcomes=shift_outcomes,
+    )
+
+
+def _build_infeasible_plan(
+    *,
+    solver_mode: SolverMode,
+    problems: list[SchedulingProblemInput],
+    runtime_ms: float,
+    weights: SolverWeights,
+) -> OptimizationPlan:
+    return _assemble_plan(
+        solver_mode=solver_mode,
+        solver_raw_optimal=False,
+        problems=problems,
+        selected_pairs=set(),
+        runtime_ms=runtime_ms,
+        weights=weights,
+        max_util_override=0,
+    )
+
+
+def _to_allocation(
+    *,
+    cand: CandidateComplianceResult,
+    selected: bool,
+    baseline: CandidateComplianceResult | None,
+    weights: SolverWeights,
+) -> ShiftCandidateAllocation:
+    return ShiftCandidateAllocation(
+        caregiver_id=cand.caregiver_id,
+        synthetic_code=cand.synthetic_code,
+        display_name=cand.display_name,
+        home_region=cand.home_region,
+        selected=selected,
+        marginal_cost=compute_candidate_marginal_cost(cand=cand, weights=weights),
+        travel_km=cand.travel_km or 0,
+        travel_minutes=cand.travel_minutes or 0,
+        existing_week_minutes=cand.existing_week_minutes,
+        projected_week_minutes=cand.projected_week_minutes,
+        max_weekly_minutes=cand.max_weekly_minutes,
+        soft_overtime_minutes=cand.soft_overtime_minutes,
+        preference_score=cand.preference_score,
+        continuity_visits=cand.continuity_visits,
+        skill_bonus=cand.skill_bonus,
+        trade_off_summary=_build_trade_off_summary(
+            cand=cand,
+            baseline=baseline,
+            selected=selected,
+        ),
+    )

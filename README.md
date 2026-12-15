@@ -79,4 +79,10 @@ The first end-to-end vertical slice is the priority. Secondary documentation and
   .\.venv\Scripts\pytest.exe backend/tests -v
   ```
 - **Unit tests only (no PostgreSQL required):** `.\.venv\Scripts\pytest.exe backend/tests -m "not postgres" -v`
+- **Scheduling Intelligence benchmarks (Greedy vs OR-Tools CP-SAT, Milestone 3):**
+  ```powershell
+  .\.venv\Scripts\python.exe -m app.evaluation.run_benchmark --profile small --seed 42 --include-stress
+  .\.venv\Scripts\python.exe -m app.evaluation.run_benchmark --profile eval --seed 42 --include-stress
+  ```
+  See [`docs/SCHEDULING_INTELLIGENCE_SPEC.md`](docs/SCHEDULING_INTELLIGENCE_SPEC.md) for constraint formulas, objective weights, and rule definitions.
 - **Frontend checks:** `cd frontend; npm run typecheck; npm run lint; npm run test; npm run build`

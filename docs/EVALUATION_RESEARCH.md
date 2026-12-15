@@ -121,3 +121,15 @@ Record:
 ## 11. Literature review requirement
 
 Before claiming novelty, search current peer-reviewed work on multi-agent LLM orchestration, workflow agents, scheduling optimization, human-AI collaboration, reliability, and agent evaluation. Maintain a bibliography with DOI/URL, publication date, method, limitations, and relevance. Do not cite papers that have not been verified.
+
+## 12. Milestone 3 Baseline Evaluation: Greedy vs OR-Tools CP-SAT
+
+Executed via `.\.venv\Scripts\python.exe -m app.evaluation.run_benchmark --profile <small|eval> --seed 42 --include-stress`:
+
+| Dataset / Profile | Seed & Checksum | Greedy Fill Rate | CP-SAT Fill Rate | Greedy Objective | CP-SAT Objective | Violations (Both) | Retrieval Recall |
+|---|---|---|---|---|---|---|---|
+| `small` (2 uncovered shifts) | `42` (`135adc07...`) | `1.0` (`2/2`) | `1.0` (`2/2`) | `4400` (`max_util=2250 bp`, `stddev=530.33 bp`) | `3400` (`max_util=1500 bp`, `stddev=0.0 bp`) | `0` | `1.0` |
+| `eval` (15 uncovered shifts) | `42` (`35edfaf7...`) | `1.0` (`15/15`) | `1.0` (`15/15`) | `14900` (`skill_bonus=3400`) | `14600` (`skill_bonus=3700`) | `0` | `1.0` |
+| `contention-stress-v1` (2 competing shifts) | `42` (canonical stress) | `0.5` (`1/2`) | `1.0` (`2/2`) | `2002200` (`uncovered=2000000`) | `3100` (`uncovered=0`) | `0` | `1.0` |
+
+Key observation: In `contention-stress-v1`, Greedy assigns the sole dual-region specialist to the nearby shift first and leaves the second remote shift uncovered (`50%` fill rate), whereas OR-Tools CP-SAT looks ahead globally across both shifts and allocates the generalist nearby and the specialist remotely to achieve `100%` coverage with zero compliance violations.
