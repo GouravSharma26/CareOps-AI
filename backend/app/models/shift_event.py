@@ -47,6 +47,7 @@ class ShiftEvent(UUIDPrimaryKeyMixin, Base):
             ondelete="RESTRICT",
             name="fk_shift_events_caregiver_agency",
         ),
+        UniqueConstraint("id", "agency_id", name="uq_shift_events_id_agency"),
         UniqueConstraint(
             "agency_id",
             "source",

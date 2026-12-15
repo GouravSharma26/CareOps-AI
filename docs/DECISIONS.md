@@ -170,4 +170,15 @@ Record significant decisions here. Each ADR should include: context, options, de
 **Status:** Accepted (Milestone 4)
 **Date:** 2026-12-15
 
+## ADR-020 — Milestone 4.1 Transactional Cancellation Outbox, Per-Node Idempotency, & Privacy Minimization
+**Context:** Independent reliability review of Milestone 4 (`f79bae9`) identified four operational failure gaps and one privacy risk: (1) a crash between `CancellationService.cancel_shift()` commit and `WorkflowRun` creation left idempotent cancellation replays without a workflow, and `failed_retryable` workflows did not resume on replay; (2) LangGraph checkpoint persistence (`put_writes`/`put`) happens after node DB commits, creating a replay window that could re-invoke `LLMGateway` or `SchedulingService.generate_shift_recommendation()`; (3) failed attempts lacked explicit failed `WorkflowTask` error persistence and stranded `'running'` task cleanup; (4) concurrent recovery lacked non-blocking exclusive execution locks and an operator `POST /workflows/{workflow_id}/resume` endpoint; and (5) unrestricted cancellation `reason` free text could carry personal/health text into `ShiftMonitorAgent`'s optional LLM prompt.
+**Options:**
+1. Rely on best-effort application pre-checks without schema constraints or an outbox.
+2. Introduce migration `0009`: transactional `workflow_outbox` recorded atomically inside `CancellationService.cancel_shift()`, composite `(id, agency_id)` FKs on `workflows` (`fk_workflows_trigger_event_agency`, `fk_workflows_recommendation_agency`) + `uq_workflows_trigger_event`, `scheduling_recommendations.source_workflow_id` (`uq_sched_rec_one_per_workflow`), and `workflow_tasks` durable per-node idempotency (`idempotency_key`, `result_json`, `error_code`, `error_summary`, `uq_workflow_tasks_one_completed_per_node`); wrap node execution in `_try_replay_completed_node` + `_reconcile_workflow_from_final_state` + `close_stale_running_tasks` + non-blocking process + PostgreSQL `pg_try_advisory_lock`; add `POST /api/v1/workflows/{workflow_id}/resume`; and normalize cancellation reasons via `categorize_cancellation_reason()` before any optional LLM prompt or graph snapshot.
+**Decision:** Implement Option 2 cleanly on top of `f79bae9` without altering `0001`–`0008` or Neon.
+**Rationale:** Converts cancellation-to-workflow dispatch and per-node application side effects into idempotent, replay-safe operations under real checkpoint failures (`put_writes` & `put`), prevents concurrent duplicate recovery execution, enforces end-to-end composite agency integrity in PostgreSQL, and eliminates raw PII/medical free text from external LLM prompts and traces.
+**Consequences:** Cancellation replay tolerates concurrent execution safely by returning current state while explicit `/resume` rejects concurrent callers with `409`; automated periodic background outbox sweeping remains deferred to Milestone 7 workers.
+**Status:** Accepted (Milestone 4.1)
+**Date:** 2026-12-15
+
 Add future ADRs; do not silently change these decisions.

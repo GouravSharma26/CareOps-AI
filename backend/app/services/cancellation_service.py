@@ -11,13 +11,16 @@ from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.agents.shift_monitor import categorize_cancellation_reason
 from app.models.base import utc_now
 from app.models.shift import Shift, ShiftAssignment
 from app.models.shift_event import ShiftEvent
+from app.models.workflow import WorkflowOutbox
 from app.repositories.caregiver_repository import CaregiverRepository
 from app.repositories.event_repository import EventRepository
 from app.repositories.idempotency_repository import IdempotencyRepository
 from app.repositories.shift_repository import ShiftRepository
+from app.repositories.workflow_repository import WorkflowRepository
 from app.schemas.shift import ShiftEventCreate, ShiftEventRead
 from app.services.errors import (
     BadRequestError,
@@ -50,6 +53,7 @@ class CancellationService:
         self._shifts = ShiftRepository(session)
         self._events = EventRepository(session)
         self._idempotency = IdempotencyRepository(session)
+        self._workflows = WorkflowRepository(session)
 
     def cancel_shift(
         self,
@@ -65,6 +69,7 @@ class CancellationService:
         expected_version: int | None = None,
         occurred_at: datetime | None = None,
         correlation_id: str | None = None,
+        trigger_recovery: bool = True,
     ) -> CancellationOutcome:
         """Record an idempotent cancellation event and update shift/assignment state."""
         normalized_key = idempotency_key.strip()
@@ -79,6 +84,7 @@ class CancellationService:
             cancel_entire_shift=cancel_entire_shift,
             expected_version=expected_version,
             occurred_at=occurred_at,
+            trigger_recovery=trigger_recovery,
         )
 
         # Serialize concurrent attempts sharing the same `(agency_id, operation, key)`
@@ -233,6 +239,24 @@ class CancellationService:
 
         try:
             event: ShiftEvent = self._events.record_event(event_payload)
+            if trigger_recovery:
+                self._workflows.add_outbox(
+                    WorkflowOutbox(
+                        agency_id=agency_id,
+                        shift_id=shift_id,
+                        trigger_event_id=event.id,
+                        workflow_type="shift_recovery",
+                        idempotency_key=f"shift-cancel:{event.id}",
+                        status="pending",
+                        attempt_count=0,
+                        payload_json={
+                            "reason_category": categorize_cancellation_reason(reason),
+                            "initiated_by": actor_id,
+                            "correlation_id": correlation_id,
+                            "cancel_entire_shift": cancel_entire_shift,
+                        },
+                    )
+                )
             serialized_event = ShiftEventRead.model_validate(event).model_dump(mode="json")
             response_json: dict[str, Any] = {
                 "event": serialized_event,
@@ -276,6 +300,7 @@ def _compute_request_hash(
     cancel_entire_shift: bool,
     expected_version: int | None,
     occurred_at: datetime | None,
+    trigger_recovery: bool,
 ) -> str:
     canonical = json.dumps(
         {
@@ -286,6 +311,7 @@ def _compute_request_hash(
             "cancel_entire_shift": cancel_entire_shift,
             "expected_version": expected_version,
             "occurred_at": occurred_at.isoformat() if occurred_at is not None else None,
+            "trigger_recovery": trigger_recovery,
         },
         sort_keys=True,
         separators=(",", ":"),

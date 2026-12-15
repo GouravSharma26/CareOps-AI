@@ -15,7 +15,7 @@ class ShiftRecoveryGraphState(TypedDict, total=False):
     initiated_by: str
     solver_mode: str
     use_llm_monitor: bool
-    reason_hint: str | None
+    reason_category: str | None
 
     current_node: str
     workflow_status: str

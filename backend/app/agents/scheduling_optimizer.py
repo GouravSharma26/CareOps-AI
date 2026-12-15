@@ -89,12 +89,14 @@ class SchedulingOptimizationAgent:
             span.set_attribute("shift.id", str(agent_input.shift_id))
             span.set_attribute("solver.mode", agent_input.solver_mode)
 
+            wf_uuid = UUID(agent_input.workflow_id) if agent_input.workflow_id else None
             rec = self._toolset.generate_shift_proposal(
                 agency_id=agent_input.agency_id,
                 shift_id=agent_input.shift_id,
                 actor_id=agent_input.actor_id,
                 solver_mode=agent_input.solver_mode,
                 persist=True,
+                source_workflow_id=wf_uuid,
             )
             selected_ids = [
                 UUID(str(item["caregiver_id"]))

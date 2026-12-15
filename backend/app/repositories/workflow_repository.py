@@ -4,10 +4,17 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from app.models.workflow import AgentExecution, WorkflowEvent, WorkflowRun, WorkflowTask
+from app.models.base import utc_now
+from app.models.workflow import (
+    AgentExecution,
+    WorkflowEvent,
+    WorkflowOutbox,
+    WorkflowRun,
+    WorkflowTask,
+)
 
 
 class WorkflowRepository:
@@ -234,3 +241,109 @@ class WorkflowRepository:
             ).all()
         )
         return rows, total
+
+    def get_completed_task(
+        self,
+        *,
+        agency_id: UUID,
+        workflow_id: UUID,
+        node_name: str,
+    ) -> WorkflowTask | None:
+        """Return the already-completed durable task for `(workflow_id, node_name)` if present."""
+        return self._session.scalar(
+            select(WorkflowTask).where(
+                WorkflowTask.agency_id == agency_id,
+                WorkflowTask.workflow_id == workflow_id,
+                WorkflowTask.node_name == node_name,
+                WorkflowTask.status == "completed",
+            )
+        )
+
+    def next_task_attempt(
+        self,
+        *,
+        agency_id: UUID,
+        workflow_id: UUID,
+        node_name: str,
+    ) -> int:
+        """Compute next strictly monotonic `attempt_count` for `(workflow_id, node_name)`."""
+        current = self._session.scalar(
+            select(func.max(WorkflowTask.attempt_count)).where(
+                WorkflowTask.agency_id == agency_id,
+                WorkflowTask.workflow_id == workflow_id,
+                WorkflowTask.node_name == node_name,
+            )
+        )
+        return int(current or 0) + 1
+
+    def close_stale_running_tasks(
+        self,
+        *,
+        agency_id: UUID,
+        workflow_id: UUID,
+        error_code: str,
+        error_summary: str,
+    ) -> int:
+        """Transition any stranded `running` tasks to `failed` before starting recovery."""
+        now = utc_now()
+        result = self._session.execute(
+            update(WorkflowTask)
+            .where(
+                WorkflowTask.agency_id == agency_id,
+                WorkflowTask.workflow_id == workflow_id,
+                WorkflowTask.status == "running",
+            )
+            .values(
+                status="failed",
+                error_code=error_code[:64],
+                error_summary=error_summary[:500],
+                completed_at=now,
+            )
+        )
+        self._session.flush()
+        return int(result.rowcount or 0)  # type: ignore[attr-defined]
+
+    def mark_task_failed(
+        self,
+        *,
+        agency_id: UUID,
+        task_id: UUID,
+        error_code: str,
+        error_summary: str,
+    ) -> None:
+        """Persist failure metadata onto a specific `WorkflowTask` row."""
+        now = utc_now()
+        self._session.execute(
+            update(WorkflowTask)
+            .where(
+                WorkflowTask.id == task_id,
+                WorkflowTask.agency_id == agency_id,
+            )
+            .values(
+                status="failed",
+                error_code=error_code[:64],
+                error_summary=error_summary[:500],
+                completed_at=now,
+            )
+        )
+        self._session.flush()
+
+    def add_outbox(self, item: WorkflowOutbox) -> WorkflowOutbox:
+        """Persist a new durable `WorkflowOutbox` row inside the active transaction."""
+        self._session.add(item)
+        self._session.flush()
+        return item
+
+    def get_outbox_by_trigger_event(
+        self,
+        *,
+        agency_id: UUID,
+        trigger_event_id: UUID,
+    ) -> WorkflowOutbox | None:
+        """Look up an outbox recovery request by `(agency_id, trigger_event_id)`."""
+        return self._session.scalar(
+            select(WorkflowOutbox).where(
+                WorkflowOutbox.agency_id == agency_id,
+                WorkflowOutbox.trigger_event_id == trigger_event_id,
+            )
+        )

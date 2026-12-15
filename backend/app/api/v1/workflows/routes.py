@@ -101,6 +101,21 @@ def get_workflow_trace(
     )
 
 
+@router.post("/{workflow_id}/resume", response_model=WorkflowTraceResponse)
+def resume_workflow(
+    workflow_id: UUID,
+    principal: AuthenticatedPrincipal = Depends(require_roles("admin", "coordinator")),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> WorkflowTraceResponse:
+    """Resume an interrupted agency workflow from its persisted PostgreSQL checkpoint."""
+    return WorkflowService(db, settings=settings).resume_workflow(
+        agency_id=principal.agency_id,
+        workflow_id=workflow_id,
+        actor_id=f"user:{principal.user_id}",
+    )
+
+
 @router.get("/{workflow_id}/events", response_model=PaginatedResponse[WorkflowEventRead])
 def list_workflow_events(
     workflow_id: UUID,

@@ -42,6 +42,18 @@ class WorkflowRun(UUIDPrimaryKeyMixin, TimestampMixin, VersionMixin, Base):
             ondelete="RESTRICT",
             name="fk_workflows_shift_agency",
         ),
+        ForeignKeyConstraint(
+            ["trigger_event_id", "agency_id"],
+            ["shift_events.id", "shift_events.agency_id"],
+            ondelete="RESTRICT",
+            name="fk_workflows_trigger_event_agency",
+        ),
+        ForeignKeyConstraint(
+            ["recommendation_id", "agency_id"],
+            ["scheduling_recommendations.id", "scheduling_recommendations.agency_id"],
+            ondelete="RESTRICT",
+            name="fk_workflows_recommendation_agency",
+        ),
         UniqueConstraint("id", "agency_id", name="uq_workflows_id_agency"),
         UniqueConstraint("thread_id", name="uq_workflows_thread_id"),
         CheckConstraint("workflow_type IN ('shift_recovery')", name="workflows_type"),
@@ -64,6 +76,15 @@ class WorkflowRun(UUIDPrimaryKeyMixin, TimestampMixin, VersionMixin, Base):
             postgresql_where=text("idempotency_key IS NOT NULL"),
             sqlite_where=text("idempotency_key IS NOT NULL"),
         ),
+        Index(
+            "uq_workflows_trigger_event",
+            "agency_id",
+            "workflow_type",
+            "trigger_event_id",
+            unique=True,
+            postgresql_where=text("trigger_event_id IS NOT NULL"),
+            sqlite_where=text("trigger_event_id IS NOT NULL"),
+        ),
     )
 
     agency_id: Mapped[UUID] = mapped_column(
@@ -75,13 +96,11 @@ class WorkflowRun(UUIDPrimaryKeyMixin, TimestampMixin, VersionMixin, Base):
     shift_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     trigger_event_id: Mapped[UUID | None] = mapped_column(
         Uuid(as_uuid=True),
-        ForeignKey("shift_events.id", ondelete="RESTRICT"),
         nullable=True,
         index=True,
     )
     recommendation_id: Mapped[UUID | None] = mapped_column(
         Uuid(as_uuid=True),
-        ForeignKey("scheduling_recommendations.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
     )
@@ -117,7 +136,7 @@ class WorkflowRun(UUIDPrimaryKeyMixin, TimestampMixin, VersionMixin, Base):
 
 
 class WorkflowTask(UUIDPrimaryKeyMixin, Base):
-    """Per-node execution attempt record within a WorkflowRun."""
+    """Per-node execution attempt record with durable completion idempotency."""
 
     __tablename__ = "workflow_tasks"
     __table_args__ = (
@@ -128,12 +147,26 @@ class WorkflowTask(UUIDPrimaryKeyMixin, Base):
             name="fk_workflow_tasks_workflow_agency",
         ),
         UniqueConstraint("id", "agency_id", name="uq_workflow_tasks_id_agency"),
+        UniqueConstraint(
+            "workflow_id",
+            "node_name",
+            "attempt_count",
+            name="uq_workflow_tasks_wf_node_attempt",
+        ),
         CheckConstraint(
             "status IN ('running', 'completed', 'failed', 'skipped')",
             name="workflow_tasks_status",
         ),
         CheckConstraint("attempt_count >= 1", name="workflow_tasks_attempt_positive"),
         Index("ix_workflow_tasks_wf_started", "workflow_id", "started_at"),
+        Index(
+            "uq_workflow_tasks_one_completed_per_node",
+            "workflow_id",
+            "node_name",
+            unique=True,
+            postgresql_where=text("status = 'completed'"),
+            sqlite_where=text("status = 'completed'"),
+        ),
     )
 
     agency_id: Mapped[UUID] = mapped_column(
@@ -147,11 +180,87 @@ class WorkflowTask(UUIDPrimaryKeyMixin, Base):
     agent_id: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    idempotency_key: Mapped[str] = mapped_column(String(200), nullable=False)
     input_ref: Mapped[str | None] = mapped_column(String(160), nullable=True)
     output_ref: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    result_json: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"),
+        nullable=True,
+    )
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_summary: Mapped[str | None] = mapped_column(String(500), nullable=True)
     started_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class WorkflowOutbox(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Durable transactional recovery outbox linking cancellation events to workflows."""
+
+    __tablename__ = "workflow_outbox"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["shift_id", "agency_id"],
+            ["shifts.id", "shifts.agency_id"],
+            ondelete="RESTRICT",
+            name="fk_workflow_outbox_shift_agency",
+        ),
+        ForeignKeyConstraint(
+            ["trigger_event_id", "agency_id"],
+            ["shift_events.id", "shift_events.agency_id"],
+            ondelete="RESTRICT",
+            name="fk_workflow_outbox_event_agency",
+        ),
+        ForeignKeyConstraint(
+            ["workflow_id", "agency_id"],
+            ["workflows.id", "workflows.agency_id"],
+            ondelete="RESTRICT",
+            name="fk_workflow_outbox_workflow_agency",
+        ),
+        UniqueConstraint("trigger_event_id", name="uq_workflow_outbox_trigger_event"),
+        UniqueConstraint(
+            "agency_id",
+            "workflow_type",
+            "idempotency_key",
+            name="uq_workflow_outbox_agency_key",
+        ),
+        CheckConstraint("workflow_type IN ('shift_recovery')", name="workflow_outbox_type"),
+        CheckConstraint(
+            "status IN ('pending', 'processing', 'completed', "
+            "'no_recovery_needed', 'failed_retryable', 'cancelled')",
+            name="workflow_outbox_status",
+        ),
+        CheckConstraint("attempt_count >= 0", name="workflow_outbox_attempt_nonneg"),
+        Index("ix_workflow_outbox_agency_status", "agency_id", "status", "created_at"),
+    )
+
+    agency_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("agencies.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    shift_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    trigger_event_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    workflow_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True, index=True)
+    workflow_type: Mapped[str] = mapped_column(
+        String(48), nullable=False, default="shift_recovery", server_default="shift_recovery"
+    )
+    idempotency_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="pending", server_default="pending"
+    )
+    attempt_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    payload_json: Mapped[dict[str, Any]] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"),
+        nullable=False,
+        default=dict,
+    )
+    last_error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_error_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 

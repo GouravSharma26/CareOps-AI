@@ -1,18 +1,23 @@
-"""Application service orchestrating Milestone 4 LangGraph shift-recovery workflows."""
+"""Application service orchestrating reliable, idempotent LangGraph shift-recovery."""
 
+import hashlib
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import MemorySaver
 from opentelemetry import trace
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.agents.base import safe_error_summary
 from app.agents.registry import get_agent_contract, list_registered_agent_contracts
+from app.agents.shift_monitor import categorize_cancellation_reason
 from app.domain.scheduling import SolverMode
 from app.infrastructure.config import Settings
 from app.llm.gateway import LLMGateway
@@ -38,6 +43,27 @@ from app.schemas.workflow import (
 from app.services.errors import ConflictError, NotFoundError
 
 tracer = trace.get_tracer("careops.workflows")
+
+TERMINAL_WORKFLOW_STATUSES = frozenset(
+    {"proposal_ready", "no_recovery_needed", "no_candidates", "infeasible", "cancelled"}
+)
+
+_LOCK_GUARD = threading.Lock()
+_PROCESS_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_process_lock(lock_name: str) -> threading.Lock:
+    with _LOCK_GUARD:
+        lock = _PROCESS_LOCKS.get(lock_name)
+        if lock is None:
+            lock = threading.Lock()
+            _PROCESS_LOCKS[lock_name] = lock
+        return lock
+
+
+def _advisory_lock_key(lock_name: str) -> int:
+    digest = hashlib.sha256(lock_name.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big", signed=False) & 0x7FFF_FFFF_FFFF_FFFF
 
 
 class WorkflowService:
@@ -67,6 +93,43 @@ class WorkflowService:
             if raw.startswith("postgresql"):
                 return raw
         return None
+
+    @contextmanager
+    def _exclusive_lock(self, lock_name: str) -> Iterator[bool]:
+        """Try non-blocking process + PostgreSQL session advisory lock for one resource."""
+        proc_lock = _get_process_lock(lock_name)
+        if not proc_lock.acquire(blocking=False):
+            yield False
+            return
+
+        bind = self._session.get_bind()
+        pg_conn = None
+        lock_key = _advisory_lock_key(lock_name)
+        pg_acquired = False
+        try:
+            if bind is not None and bind.dialect.name == "postgresql":
+                pg_conn = bind.engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+                pg_acquired = bool(
+                    pg_conn.scalar(
+                        text("SELECT pg_try_advisory_lock(:lock_key)"),
+                        {"lock_key": lock_key},
+                    )
+                )
+                if not pg_acquired:
+                    yield False
+                    return
+            yield True
+        finally:
+            if pg_conn is not None:
+                try:
+                    if pg_acquired:
+                        pg_conn.execute(
+                            text("SELECT pg_advisory_unlock(:lock_key)"),
+                            {"lock_key": lock_key},
+                        )
+                finally:
+                    pg_conn.close()
+            proc_lock.release()
 
     @contextmanager
     def _checkpoint_context(
@@ -125,8 +188,35 @@ class WorkflowService:
                     raise ConflictError(
                         "Idempotency-Key was already used for a different shift workflow"
                     )
-                return self.get_workflow_trace(agency_id=agency_id, workflow_id=existing.id)
+                if existing.status in TERMINAL_WORKFLOW_STATUSES:
+                    return self.get_workflow_trace(agency_id=agency_id, workflow_id=existing.id)
+                return self._resume_or_return_busy(
+                    agency_id=agency_id,
+                    workflow_id=existing.id,
+                    actor_id=actor_id,
+                    raise_on_busy=False,
+                    before_node_hook=before_node_hook,
+                )
 
+        if trigger_event_id is not None:
+            existing_by_ev = self._repo.get_by_trigger_event_id(
+                agency_id=agency_id,
+                trigger_event_id=trigger_event_id,
+            )
+            if existing_by_ev is not None:
+                if existing_by_ev.status in TERMINAL_WORKFLOW_STATUSES:
+                    return self.get_workflow_trace(
+                        agency_id=agency_id, workflow_id=existing_by_ev.id
+                    )
+                return self._resume_or_return_busy(
+                    agency_id=agency_id,
+                    workflow_id=existing_by_ev.id,
+                    actor_id=actor_id,
+                    raise_on_busy=False,
+                    before_node_hook=before_node_hook,
+                )
+
+        reason_category = categorize_cancellation_reason(reason_hint)
         wf_id = uuid4()
         thread_id = f"shift-recovery:{agency_id}:{wf_id}"
         initial_state: ShiftRecoveryGraphState = {
@@ -139,7 +229,7 @@ class WorkflowService:
             "initiated_by": actor_id,
             "solver_mode": solver_mode,
             "use_llm_monitor": use_llm_monitor,
-            "reason_hint": reason_hint,
+            "reason_category": reason_category,
             "current_node": "received",
             "workflow_status": "received",
             "recovery_required": False,
@@ -160,12 +250,21 @@ class WorkflowService:
             metadata_json={
                 "solver_mode": solver_mode,
                 "use_llm_monitor": use_llm_monitor,
+                "reason_category": reason_category,
             },
             state_snapshot_json=dict(initial_state),
             started_at=utc_now(),
         )
         try:
             self._repo.add_workflow(wf)
+            if trigger_event_id is not None:
+                outbox = self._repo.get_outbox_by_trigger_event(
+                    agency_id=agency_id, trigger_event_id=trigger_event_id
+                )
+                if outbox is not None:
+                    outbox.workflow_id = wf.id
+                    outbox.status = "processing"
+                    outbox.attempt_count += 1
             self._repo.record_event(
                 agency_id=agency_id,
                 workflow_id=wf.id,
@@ -176,28 +275,47 @@ class WorkflowService:
                 summary=(
                     f"Started LangGraph shift recovery workflow for shift {shift.external_ref}."
                 ),
-                payload_json={"shift_id": str(shift_id), "solver_mode": solver_mode},
+                payload_json={
+                    "shift_id": str(shift_id),
+                    "solver_mode": solver_mode,
+                    "reason_category": reason_category,
+                },
                 correlation_id=correlation_id,
             )
             self._session.commit()
         except IntegrityError as exc:
             self._session.rollback()
-            if clean_key:
+            replay = None
+            if trigger_event_id is not None:
+                replay = self._repo.get_by_trigger_event_id(
+                    agency_id=agency_id,
+                    trigger_event_id=trigger_event_id,
+                )
+            if replay is None and clean_key:
                 replay = self._repo.get_by_idempotency_key(
                     agency_id=agency_id,
                     workflow_type="shift_recovery",
                     idempotency_key=clean_key,
                 )
-                if replay is not None:
-                    return self.get_workflow_trace(agency_id=agency_id, workflow_id=replay.id)
+            if replay is not None:
+                return self._resume_or_return_busy(
+                    agency_id=agency_id,
+                    workflow_id=replay.id,
+                    actor_id=actor_id,
+                    raise_on_busy=False,
+                    before_node_hook=before_node_hook,
+                )
             raise ConflictError("Duplicate workflow trigger detected") from exc
 
-        return self._execute_graph(
-            agency_id=agency_id,
-            workflow_id=wf_id,
-            initial_state=initial_state,
-            before_node_hook=before_node_hook,
-        )
+        with self._exclusive_lock(f"workflow:{wf_id}") as acquired:
+            if not acquired:
+                return self.get_workflow_trace(agency_id=agency_id, workflow_id=wf_id)
+            return self._execute_graph(
+                agency_id=agency_id,
+                workflow_id=wf_id,
+                initial_state=initial_state,
+                before_node_hook=before_node_hook,
+            )
 
     def _execute_graph(
         self,
@@ -228,7 +346,7 @@ class WorkflowService:
                 )
                 config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
                 try:
-                    graph.invoke(initial_state, config=config)
+                    final_state = graph.invoke(initial_state, config=config)
                 except Exception as exc:
                     self._session.rollback()
                     self._record_workflow_failure(
@@ -238,6 +356,12 @@ class WorkflowService:
                     )
                     raise
 
+                self._reconcile_workflow_from_final_state(
+                    agency_id=agency_id,
+                    workflow_id=workflow_id,
+                    final_state=final_state if isinstance(final_state, dict) else None,
+                )
+                self._sync_outbox_terminal(agency_id=agency_id, workflow_id=workflow_id)
                 checkpoint_meta = inspect_thread_checkpoint_with_saver(
                     saver=saver,
                     backend=_backend,
@@ -250,26 +374,173 @@ class WorkflowService:
             checkpoint_meta=checkpoint_meta,
         )
 
+    def _resume_or_return_busy(
+        self,
+        *,
+        agency_id: UUID,
+        workflow_id: UUID,
+        actor_id: str,
+        raise_on_busy: bool,
+        before_node_hook: BeforeNodeHook | None = None,
+    ) -> WorkflowTraceResponse:
+        with self._exclusive_lock(f"workflow:{workflow_id}") as acquired:
+            if not acquired:
+                if raise_on_busy:
+                    raise ConflictError(f"Workflow {workflow_id} execution is already in progress")
+                return self.get_workflow_trace(agency_id=agency_id, workflow_id=workflow_id)
+
+            wf = self.get_workflow(agency_id=agency_id, workflow_id=workflow_id)
+            if wf.status in TERMINAL_WORKFLOW_STATUSES:
+                self._sync_outbox_terminal(agency_id=agency_id, workflow_id=workflow_id)
+                return self.get_workflow_trace(agency_id=agency_id, workflow_id=workflow_id)
+
+            self._repo.close_stale_running_tasks(
+                agency_id=agency_id,
+                workflow_id=workflow_id,
+                error_code="INTERRUPTED_BEFORE_COMPLETION",
+                error_summary="Previous task left running and closed prior to checkpoint resume.",
+            )
+            prev_status = wf.status
+            thread_id = wf.thread_id
+            snapshot = cast(ShiftRecoveryGraphState, dict(wf.state_snapshot_json))
+            if wf.trigger_event_id is not None:
+                outbox = self._repo.get_outbox_by_trigger_event(
+                    agency_id=agency_id,
+                    trigger_event_id=wf.trigger_event_id,
+                )
+                if outbox is not None:
+                    outbox.workflow_id = wf.id
+                    outbox.status = "processing"
+                    outbox.attempt_count += 1
+            self._session.commit()
+
+            with self._checkpoint_context() as (saver, _backend):
+                cp_meta = inspect_thread_checkpoint_with_saver(
+                    saver=saver,
+                    backend=_backend,
+                    thread_id=thread_id,
+                )
+
+            if cp_meta.checkpoint_count == 0:
+                if prev_status != "received":
+                    raise ConflictError(
+                        f"Workflow {workflow_id} lacks a valid PostgreSQL checkpoint to resume from"
+                    )
+                resume_input: ShiftRecoveryGraphState | None = snapshot
+            else:
+                resume_input = None
+
+            wf_live = self.get_workflow(agency_id=agency_id, workflow_id=workflow_id)
+            self._repo.record_event(
+                agency_id=agency_id,
+                workflow_id=workflow_id,
+                event_type="workflow_resumed",
+                from_state=prev_status,
+                to_state=wf_live.current_node,
+                node_name=wf_live.current_node,
+                summary=f"Resumed LangGraph shift recovery from checkpoint ({actor_id}).",
+                payload_json={
+                    "checkpoint_count": cp_meta.checkpoint_count,
+                    "latest_checkpoint_id": cp_meta.latest_checkpoint_id,
+                },
+                correlation_id=wf_live.correlation_id,
+            )
+            self._session.commit()
+
+            return self._execute_graph(
+                agency_id=agency_id,
+                workflow_id=workflow_id,
+                initial_state=resume_input,
+                before_node_hook=before_node_hook,
+            )
+
+    def resume_workflow(
+        self,
+        *,
+        agency_id: UUID,
+        workflow_id: UUID,
+        actor_id: str,
+        before_node_hook: BeforeNodeHook | None = None,
+    ) -> WorkflowTraceResponse:
+        """Controlled recovery endpoint logic: reject terminal/concurrent runs and resume."""
+        wf = self.get_workflow(agency_id=agency_id, workflow_id=workflow_id)
+        if wf.status in TERMINAL_WORKFLOW_STATUSES:
+            raise ConflictError(
+                f"Workflow {workflow_id} is already in terminal status '{wf.status}' "
+                "and cannot be resumed"
+            )
+        return self._resume_or_return_busy(
+            agency_id=agency_id,
+            workflow_id=workflow_id,
+            actor_id=actor_id,
+            raise_on_busy=True,
+            before_node_hook=before_node_hook,
+        )
+
     def resume_from_checkpoint(
         self,
         *,
         agency_id: UUID,
         workflow_id: UUID,
+        actor_id: str = "system:resume",
         before_node_hook: BeforeNodeHook | None = None,
     ) -> WorkflowTraceResponse:
         """Resume an interrupted LangGraph shift-recovery workflow from its durable checkpoint."""
-        wf = self._repo.get_by_id(agency_id=agency_id, workflow_id=workflow_id)
-        if wf is None:
-            raise NotFoundError("Workflow not found")
-        if wf.status in ("proposal_ready", "no_recovery_needed", "no_candidates", "cancelled"):
-            return self.get_workflow_trace(agency_id=agency_id, workflow_id=workflow_id)
-
-        return self._execute_graph(
+        return self.resume_workflow(
             agency_id=agency_id,
             workflow_id=workflow_id,
-            initial_state=None,
+            actor_id=actor_id,
             before_node_hook=before_node_hook,
         )
+
+    def _reconcile_workflow_from_final_state(
+        self,
+        *,
+        agency_id: UUID,
+        workflow_id: UUID,
+        final_state: dict[str, Any] | None,
+    ) -> None:
+        """Sync WorkflowRun if LangGraph applied committed pending writes without re-invoking."""
+        if not final_state:
+            return
+        wf = self._repo.get_by_id(agency_id=agency_id, workflow_id=workflow_id)
+        if wf is None:
+            return
+        resolved_status = str(final_state.get("workflow_status") or wf.status)
+        resolved_node = str(final_state.get("current_node") or wf.current_node)
+        rec_raw = final_state.get("recommendation_id")
+        if wf.status != resolved_status or wf.error_code is not None:
+            wf.status = resolved_status
+            wf.current_node = resolved_node
+            wf.error_code = None
+            wf.error_message = None
+            if rec_raw:
+                wf.recommendation_id = UUID(str(rec_raw))
+            if resolved_status in TERMINAL_WORKFLOW_STATUSES and wf.completed_at is None:
+                wf.completed_at = utc_now()
+            wf.state_snapshot_json = {**wf.state_snapshot_json, **final_state}
+            self._session.commit()
+
+    def _sync_outbox_terminal(self, *, agency_id: UUID, workflow_id: UUID) -> None:
+        wf = self._repo.get_by_id(agency_id=agency_id, workflow_id=workflow_id)
+        if wf is None or wf.trigger_event_id is None:
+            return
+        outbox = self._repo.get_outbox_by_trigger_event(
+            agency_id=agency_id,
+            trigger_event_id=wf.trigger_event_id,
+        )
+        if outbox is None:
+            return
+        outbox.workflow_id = wf.id
+        outbox.last_error_code = None
+        outbox.last_error_message = None
+        if wf.status == "no_recovery_needed":
+            outbox.status = "no_recovery_needed"
+            outbox.completed_at = wf.completed_at or utc_now()
+        elif wf.status in TERMINAL_WORKFLOW_STATUSES:
+            outbox.status = "completed"
+            outbox.completed_at = wf.completed_at or utc_now()
+        self._session.commit()
 
     def _record_workflow_failure(
         self,
@@ -282,9 +553,20 @@ class WorkflowService:
         if wf is None:
             return
         prev = wf.status
+        err_code = type(exc).__name__[:64]
+        err_summary = safe_error_summary(exc)
         wf.status = "failed_retryable"
-        wf.error_code = type(exc).__name__[:64]
-        wf.error_message = safe_error_summary(exc)
+        wf.error_code = err_code
+        wf.error_message = err_summary
+        if wf.trigger_event_id is not None:
+            outbox = self._repo.get_outbox_by_trigger_event(
+                agency_id=agency_id, trigger_event_id=wf.trigger_event_id
+            )
+            if outbox is not None:
+                outbox.workflow_id = wf.id
+                outbox.status = "failed_retryable"
+                outbox.last_error_code = err_code
+                outbox.last_error_message = err_summary
         self._repo.record_event(
             agency_id=agency_id,
             workflow_id=workflow_id,
@@ -292,11 +574,90 @@ class WorkflowService:
             from_state=prev,
             to_state="failed_retryable",
             node_name=wf.current_node,
-            summary=wf.error_message[:380],
-            payload_json={"error_code": wf.error_code},
+            summary=err_summary[:380],
+            payload_json={"error_code": err_code},
             correlation_id=wf.correlation_id,
         )
         self._session.commit()
+
+    def process_cancellation_recovery(
+        self,
+        *,
+        agency_id: UUID,
+        shift_id: UUID,
+        event_id: UUID,
+        actor_id: str,
+        correlation_id: str | None = None,
+        reason: str | None = None,
+        use_llm_monitor: bool = False,
+        before_node_hook: BeforeNodeHook | None = None,
+    ) -> WorkflowTraceResponse | None:
+        """Execute, resume, or safely replay cancellation recovery backed by WorkflowOutbox."""
+        outbox = self._repo.get_outbox_by_trigger_event(
+            agency_id=agency_id,
+            trigger_event_id=event_id,
+        )
+        existing_wf = self._repo.get_by_trigger_event_id(
+            agency_id=agency_id,
+            trigger_event_id=event_id,
+        )
+        if existing_wf is None and outbox is None:
+            return None
+
+        if existing_wf is not None:
+            if existing_wf.status in TERMINAL_WORKFLOW_STATUSES:
+                self._sync_outbox_terminal(agency_id=agency_id, workflow_id=existing_wf.id)
+                return self.get_workflow_trace(agency_id=agency_id, workflow_id=existing_wf.id)
+            return self._resume_or_return_busy(
+                agency_id=agency_id,
+                workflow_id=existing_wf.id,
+                actor_id=actor_id,
+                raise_on_busy=False,
+                before_node_hook=before_node_hook,
+            )
+
+        reason_hint = reason
+        if outbox is not None and reason_hint is None:
+            reason_hint = str(outbox.payload_json.get("reason_category", ""))
+
+        with self._exclusive_lock(f"outbox-event:{event_id}") as acquired:
+            if not acquired:
+                wf_race = self._repo.get_by_trigger_event_id(
+                    agency_id=agency_id, trigger_event_id=event_id
+                )
+                if wf_race is not None:
+                    return self.get_workflow_trace(agency_id=agency_id, workflow_id=wf_race.id)
+                return None
+
+            existing_after = self._repo.get_by_trigger_event_id(
+                agency_id=agency_id, trigger_event_id=event_id
+            )
+            if existing_after is not None:
+                if existing_after.status in TERMINAL_WORKFLOW_STATUSES:
+                    self._sync_outbox_terminal(agency_id=agency_id, workflow_id=existing_after.id)
+                    return self.get_workflow_trace(
+                        agency_id=agency_id, workflow_id=existing_after.id
+                    )
+                return self._resume_or_return_busy(
+                    agency_id=agency_id,
+                    workflow_id=existing_after.id,
+                    actor_id=actor_id,
+                    raise_on_busy=False,
+                    before_node_hook=before_node_hook,
+                )
+
+            return self.start_shift_recovery(
+                agency_id=agency_id,
+                shift_id=shift_id,
+                actor_id=actor_id,
+                trigger_event_id=event_id,
+                idempotency_key=f"shift-cancel:{event_id}",
+                correlation_id=correlation_id,
+                solver_mode="ortools_cpsat",
+                use_llm_monitor=use_llm_monitor,
+                reason_hint=reason_hint,
+                before_node_hook=before_node_hook,
+            )
 
     def trigger_recovery_for_cancellation(
         self,
@@ -309,14 +670,18 @@ class WorkflowService:
         reason: str | None = None,
         use_llm_monitor: bool = False,
     ) -> WorkflowTraceResponse:
-        """Idempotently trigger or retrieve recovery workflow associated with a cancellation."""
-        existing = self._repo.get_by_trigger_event_id(
+        """Backward-compatible wrapper invoking `process_cancellation_recovery` cleanly."""
+        res = self.process_cancellation_recovery(
             agency_id=agency_id,
-            trigger_event_id=event_id,
+            shift_id=shift_id,
+            event_id=event_id,
+            actor_id=actor_id,
+            correlation_id=correlation_id,
+            reason=reason,
+            use_llm_monitor=use_llm_monitor,
         )
-        if existing is not None:
-            return self.get_workflow_trace(agency_id=agency_id, workflow_id=existing.id)
-
+        if res is not None:
+            return res
         return self.start_shift_recovery(
             agency_id=agency_id,
             shift_id=shift_id,

@@ -23,7 +23,6 @@ from app.api.v1.shifts.schemas import (
 )
 from app.infrastructure.config import Settings, get_settings
 from app.observability.logging import correlation_id_ctx
-from app.repositories.workflow_repository import WorkflowRepository
 from app.schemas.shift import (
     ShiftAssignmentCreate,
     ShiftCreate,
@@ -194,6 +193,7 @@ def cancel_shift(
         expected_version=payload.version,
         occurred_at=payload.occurred_at,
         correlation_id=correlation_id_ctx.get(),
+        trigger_recovery=payload.trigger_recovery,
     )
 
     workflow_id: UUID | None = None
@@ -201,24 +201,15 @@ def cancel_shift(
     recommendation_id: UUID | None = None
     event_uuid = UUID(str(outcome.event["id"]))
     if payload.trigger_recovery:
-        if outcome.idempotent_replay:
-            existing_wf = WorkflowRepository(db).get_by_trigger_event_id(
-                agency_id=principal.agency_id,
-                trigger_event_id=event_uuid,
-            )
-            if existing_wf is not None:
-                workflow_id = existing_wf.id
-                workflow_status = existing_wf.status
-                recommendation_id = existing_wf.recommendation_id
-        else:
-            trace = WorkflowService(db, settings=settings).trigger_recovery_for_cancellation(
-                agency_id=principal.agency_id,
-                shift_id=shift_id,
-                event_id=event_uuid,
-                actor_id=f"user:{principal.user_id}",
-                correlation_id=correlation_id_ctx.get(),
-                reason=payload.reason,
-            )
+        trace = WorkflowService(db, settings=settings).process_cancellation_recovery(
+            agency_id=principal.agency_id,
+            shift_id=shift_id,
+            event_id=event_uuid,
+            actor_id=f"user:{principal.user_id}",
+            correlation_id=correlation_id_ctx.get(),
+            reason=payload.reason,
+        )
+        if trace is not None:
             workflow_id = trace.workflow.id
             workflow_status = trace.workflow.status
             recommendation_id = trace.workflow.recommendation_id

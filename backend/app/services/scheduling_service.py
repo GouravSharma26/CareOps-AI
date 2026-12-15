@@ -141,9 +141,17 @@ class SchedulingService:
         actor_id: str,
         solver_mode: SolverMode = "ortools_cpsat",
         persist: bool = True,
+        source_workflow_id: UUID | None = None,
         before_persist_hook: BeforePersistHook | None = None,
     ) -> SchedulingRecommendationRead:
         """Generate an explainable recommendation snapshot without creating ShiftAssignment rows."""
+        if persist and source_workflow_id is not None:
+            existing_rec = self._repo.get_by_source_workflow_id(
+                agency_id=agency_id, source_workflow_id=source_workflow_id
+            )
+            if existing_rec is not None:
+                return SchedulingRecommendationRead.model_validate(existing_rec)
+
         t0 = perf_counter()
         batch = self._retrieval.retrieve_for_shift(
             agency_id=agency_id,
@@ -193,6 +201,13 @@ class SchedulingService:
         # Close read snapshot so locked freshness verification observes committed concurrent writes.
         self._session.rollback()
         try:
+            if source_workflow_id is not None:
+                locked_existing = self._repo.get_by_source_workflow_id(
+                    agency_id=agency_id, source_workflow_id=source_workflow_id
+                )
+                if locked_existing is not None:
+                    self._session.rollback()
+                    return SchedulingRecommendationRead.model_validate(locked_existing)
             self._verify_shifts_fresh_under_lock(
                 agency_id=agency_id,
                 shifts=[shift],
@@ -206,6 +221,7 @@ class SchedulingService:
                 outcome=outcome,
                 plan=plan,
                 batch_run_id=None,
+                source_workflow_id=source_workflow_id,
                 cred_hash=cred_hash,
                 policy_fingerprint=policy_fp,
                 runtime_ms=total_runtime_ms,
@@ -594,6 +610,7 @@ class SchedulingService:
         policy_fingerprint: str,
         runtime_ms: float,
         actor_id: str,
+        source_workflow_id: UUID | None = None,
     ) -> SchedulingRecommendation:
         (
             recommendations_json,
@@ -609,6 +626,7 @@ class SchedulingService:
                 agency_id=agency_id,
                 shift_id=shift.shift_id,
                 batch_run_id=batch_run_id,
+                source_workflow_id=source_workflow_id,
                 solver_mode=plan.solver_mode,
                 solver_termination_status=plan.solver_termination_status,
                 coverage_outcome=plan.coverage_outcome,

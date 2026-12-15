@@ -67,6 +67,14 @@ class SchedulingRecommendation(UUIDPrimaryKeyMixin, Base):
             ondelete="RESTRICT",
             name="fk_sched_rec_shift_agency",
         ),
+        ForeignKeyConstraint(
+            ["source_workflow_id", "agency_id"],
+            ["workflows.id", "workflows.agency_id"],
+            ondelete="RESTRICT",
+            use_alter=True,
+            name="fk_sched_recs_source_workflow_agency",
+        ),
+        UniqueConstraint("id", "agency_id", name="uq_sched_recs_id_agency"),
         CheckConstraint(
             "solver_mode IN ('ortools_cpsat', 'greedy_baseline')",
             name="sched_rec_solver_mode",
@@ -103,6 +111,13 @@ class SchedulingRecommendation(UUIDPrimaryKeyMixin, Base):
             postgresql_where=text("status IN ('proposed', 'partial', 'uncovered', 'infeasible')"),
             sqlite_where=text("status IN ('proposed', 'partial', 'uncovered', 'infeasible')"),
         ),
+        Index(
+            "uq_sched_rec_one_per_workflow",
+            "source_workflow_id",
+            unique=True,
+            postgresql_where=text("source_workflow_id IS NOT NULL"),
+            sqlite_where=text("source_workflow_id IS NOT NULL"),
+        ),
     )
 
     agency_id: Mapped[UUID] = mapped_column(
@@ -113,6 +128,9 @@ class SchedulingRecommendation(UUIDPrimaryKeyMixin, Base):
     )
     shift_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     batch_run_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True, index=True)
+    source_workflow_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True), nullable=True, index=True
+    )
     solver_mode: Mapped[str] = mapped_column(String(32), nullable=False)
     solver_termination_status: Mapped[str] = mapped_column(
         String(32), nullable=False, default="OPTIMAL", server_default="OPTIMAL"

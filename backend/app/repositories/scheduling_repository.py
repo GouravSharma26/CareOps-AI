@@ -129,6 +129,20 @@ class SchedulingRepository:
         self._session.flush()
         return int(result.rowcount or 0)  # type: ignore[attr-defined]
 
+    def get_by_source_workflow_id(
+        self,
+        *,
+        agency_id: UUID,
+        source_workflow_id: UUID,
+    ) -> SchedulingRecommendation | None:
+        """Return any recommendation already persisted for `source_workflow_id`."""
+        return self._session.scalar(
+            select(SchedulingRecommendation).where(
+                SchedulingRecommendation.agency_id == agency_id,
+                SchedulingRecommendation.source_workflow_id == source_workflow_id,
+            )
+        )
+
     def create_recommendation(
         self,
         *,
@@ -152,12 +166,14 @@ class SchedulingRepository:
         explanation_summary: str,
         runtime_ms: float,
         created_by_actor: str,
+        source_workflow_id: UUID | None = None,
     ) -> SchedulingRecommendation:
         """Persist a read-only coordinator proposal snapshot (never mutates ShiftAssignment)."""
         row = SchedulingRecommendation(
             agency_id=agency_id,
             shift_id=shift_id,
             batch_run_id=batch_run_id,
+            source_workflow_id=source_workflow_id,
             solver_mode=solver_mode,
             solver_termination_status=solver_termination_status,
             coverage_outcome=coverage_outcome,

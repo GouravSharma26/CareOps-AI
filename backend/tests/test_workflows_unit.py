@@ -138,6 +138,74 @@ def test_shift_monitor_deterministic_llm_optional_and_graceful_fallback() -> Non
     assert out_cancel.event_classification == "SHIFT_CANCELLED"
 
 
+def test_shift_monitor_privacy_minimization_strips_pii_from_llm_prompt_and_traces() -> None:
+    agency_id = uuid4()
+    shift_id = uuid4()
+    event_id = uuid4()
+    start_at = datetime(2027, 1, 14, 13, 0, tzinfo=UTC)
+    end_at = start_at + timedelta(hours=4)
+    sensitive_reason = (
+        "Jane Doe (+1-555-867-5309) at 742 Evergreen Terrace had chest pain / flu symptoms"
+    )
+
+    toolset = MagicMock()
+    toolset.get_shift_operational_context.return_value = {
+        "shift_id": shift_id,
+        "agency_id": agency_id,
+        "external_ref": "SHF-M4-PRIV",
+        "shift_status": "uncovered",
+        "urgency": "high",
+        "required_staff_count": 1,
+        "confirmed_staff_count": 0,
+        "proposed_staff_count": 0,
+        "cancelled_assignment_count": 1,
+        "shift_version": 2,
+        "service_region": "North",
+        "start_at": start_at,
+        "end_at": end_at,
+        "event_id": event_id,
+        "event_type": "caregiver_cancellation",
+        "event_payload": {"reason": sensitive_reason},
+    }
+
+    settings = Settings(
+        app_env="test",
+        llm_provider="fake",
+        llm_fallback_enabled=False,
+        llm_allow_paid_usage=False,
+        database_url=SecretStr("postgresql+psycopg://careops:pw@localhost:5432/careops_ai"),
+        auth_secret_key=SecretStr("unit-test-only-secret-key-32-chars!!"),
+    )
+    real_gateway = LLMGateway(settings=settings)
+    captured_prompts: list[str] = []
+
+    class _SpyGateway:
+        def generate(self, req: object) -> object:
+            captured_prompts.append(str(getattr(req, "prompt", "")))
+            return real_gateway.generate(req)  # type: ignore[arg-type]
+
+    agent = ShiftMonitorAgent(toolset=toolset, llm_gateway=_SpyGateway())  # type: ignore[arg-type]
+    out, meta = agent.run(
+        ShiftMonitorInput(
+            agency_id=agency_id,
+            shift_id=shift_id,
+            trigger_event_id=event_id,
+            workflow_id="wf-priv-1",
+            reason_hint=sensitive_reason,
+            use_llm_monitor=True,
+        )
+    )
+    assert len(captured_prompts) == 1
+    sent = captured_prompts[0]
+    for leaked in ("Jane Doe", "555-867-5309", "Evergreen", "chest pain"):
+        assert leaked not in sent
+        assert leaked not in out.summary
+        assert leaked not in (out.llm_note or "")
+        assert leaked not in str(meta.output_payload)
+    assert "reason_category=caregiver_illness" in sent
+    assert out.reason_category == "caregiver_illness"
+
+
 def test_openapi_includes_milestone_4_workflow_and_agent_routes() -> None:
     app = create_app(
         Settings(
@@ -154,6 +222,7 @@ def test_openapi_includes_milestone_4_workflow_and_agent_routes() -> None:
         "/api/v1/workflows",
         "/api/v1/workflows/{workflow_id}",
         "/api/v1/workflows/{workflow_id}/trace",
+        "/api/v1/workflows/{workflow_id}/resume",
         "/api/v1/workflows/{workflow_id}/events",
         "/api/v1/agents",
         "/api/v1/agents/{agent_id}/executions",

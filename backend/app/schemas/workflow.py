@@ -71,8 +71,11 @@ class WorkflowTaskRead(ORMBaseModel):
     agent_id: str
     status: str
     attempt_count: int
+    idempotency_key: str
     input_ref: str | None
     output_ref: str | None
+    error_code: str | None = None
+    error_summary: str | None = None
     started_at: datetime
     completed_at: datetime | None
 

@@ -107,6 +107,7 @@ class BoundedSchedulingToolset:
         actor_id: str,
         solver_mode: SolverMode = "ortools_cpsat",
         persist: bool = True,
+        source_workflow_id: UUID | None = None,
     ) -> SchedulingRecommendationRead:
         """Persist a proposal-only `SchedulingRecommendation` snapshot (never ShiftAssignment)."""
         return self._scheduling.generate_shift_recommendation(
@@ -115,4 +116,5 @@ class BoundedSchedulingToolset:
             actor_id=actor_id,
             solver_mode=solver_mode,
             persist=persist,
+            source_workflow_id=source_workflow_id,
         )

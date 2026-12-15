@@ -16,6 +16,7 @@ from app.agents.base import (
 )
 from app.llm.gateway import LLMGateway
 from app.llm.schemas import LLMRequest
+from app.observability.logging import redact_sensitive_text
 from app.tools.scheduling_tools import BoundedSchedulingToolset
 
 ShiftEventClass = Literal[
@@ -26,6 +27,41 @@ ShiftEventClass = Literal[
     "INVALID_STATE",
 ]
 
+CancellationReasonCategory = Literal[
+    "caregiver_illness",
+    "family_emergency",
+    "transport_disruption",
+    "schedule_conflict",
+    "client_requested_change",
+    "manual_recovery",
+    "operational_unavailability",
+]
+
+
+def categorize_cancellation_reason(raw_reason: str | None) -> CancellationReasonCategory:
+    """Map free-text cancellation reason into a fixed privacy-safe operational category."""
+    if not raw_reason or not raw_reason.strip():
+        return "operational_unavailability"
+    lowered = raw_reason.strip().lower()
+    if any(tok in lowered for tok in ("family", "emergency", "bereave", "childcare")):
+        return "family_emergency"
+    if any(
+        tok in lowered for tok in ("transport", "vehicle", "car", "transit", "traffic", "weather")
+    ):
+        return "transport_disruption"
+    if any(tok in lowered for tok in ("conflict", "overlap", "double", "concurrent")):
+        return "schedule_conflict"
+    if any(tok in lowered for tok in ("client", "hospital", "reschedule")):
+        return "client_requested_change"
+    if any(tok in lowered for tok in ("manual", "coordinator")):
+        return "manual_recovery"
+    if any(
+        tok in lowered
+        for tok in ("ill", "sick", "fever", "flu", "injury", "medical", "unavail", "health")
+    ):
+        return "caregiver_illness"
+    return "operational_unavailability"
+
 
 class ShiftMonitorInput(BaseModel):
     """Typed input schema for Shift Monitor Agent."""
@@ -35,6 +71,7 @@ class ShiftMonitorInput(BaseModel):
     trigger_event_id: UUID | None = None
     workflow_id: str | None = None
     correlation_id: str | None = None
+    reason_category: CancellationReasonCategory | None = None
     reason_hint: str | None = Field(default=None, max_length=250)
     use_llm_monitor: bool = False
 
@@ -66,6 +103,7 @@ class ShiftMonitorOutput(BaseModel):
     start_at: datetime
     end_at: datetime
     summary: str
+    reason_category: CancellationReasonCategory = "operational_unavailability"
     evidence_refs: list[str]
     used_llm: bool = False
     llm_note: str | None = None
@@ -117,7 +155,8 @@ class ShiftMonitorAgent:
     ) -> tuple[ShiftMonitorOutput, AgentExecutionMetadata]:
         """Inspect shift & event state and determine whether recovery workflow should proceed."""
         t0 = perf_counter()
-        input_hash = compute_canonical_input_hash(agent_input)
+        payload_hash_input = agent_input.model_copy(update={"reason_hint": None})
+        input_hash = compute_canonical_input_hash(payload_hash_input)
 
         with tracer.start_as_current_span("agent.shift_monitor") as span:
             span.set_attribute("agent.name", self.CONTRACT.agent_name)
@@ -185,23 +224,27 @@ class ShiftMonitorAgent:
 
             payload_obj = ctx.get("event_payload")
             payload_dict = payload_obj if isinstance(payload_obj, dict) else {}
-            reason_text = agent_input.reason_hint or str(payload_dict.get("reason", ""))
-            if (
-                recovery_required
-                and agent_input.use_llm_monitor
-                and self._llm is not None
-                and reason_text.strip()
-            ):
+            resolved_category: CancellationReasonCategory = (
+                agent_input.reason_category
+                or categorize_cancellation_reason(
+                    agent_input.reason_hint or str(payload_dict.get("reason", ""))
+                )
+            )
+            if recovery_required and agent_input.use_llm_monitor and self._llm is not None:
                 try:
                     llm_req = LLMRequest(
                         prompt=(
-                            "Classify this operational shift-recovery context strictly using "
-                            f"provided facts. Urgency={ctx['urgency']}, "
-                            f"open_slots={remaining_slots}, reason={reason_text[:180]}"
+                            "Classify operational shift-recovery triage using only redacted "
+                            "structured operational attributes. "
+                            f"event_classification={classification}, "
+                            f"urgency={ctx['urgency']}, "
+                            f"open_slots={remaining_slots}, "
+                            f"reason_category={resolved_category}"
                         ),
                         system_instruction=(
                             "You are a bounded Shift Monitor classifier. Summarize only safe "
-                            "operational triage context without overriding deterministic rules."
+                            "operational triage context without inventing personal identifiers "
+                            "or overriding deterministic rules."
                         ),
                         response_schema=ShiftMonitorLlmAssessment,
                         max_output_tokens=200,
@@ -213,9 +256,9 @@ class ShiftMonitorAgent:
                     llm_resp = self._llm.generate(llm_req)
                     assessment = llm_resp.parse_as(ShiftMonitorLlmAssessment)
                     used_llm = True
+                    safe_summary = redact_sensitive_text(assessment.severity_summary)[:160]
                     llm_note = (
-                        f"[{assessment.recommended_attention}/{assessment.reason_category}] "
-                        f"{assessment.severity_summary}"
+                        f"[{assessment.recommended_attention}/{resolved_category}] {safe_summary}"
                     )
                     model_provider = llm_resp.provider
                     model_name = llm_resp.model
@@ -254,6 +297,7 @@ class ShiftMonitorAgent:
                 start_at=start_at,
                 end_at=end_at,
                 summary=summary,
+                reason_category=resolved_category,
                 evidence_refs=evidence_refs,
                 used_llm=used_llm,
                 llm_note=llm_note,
