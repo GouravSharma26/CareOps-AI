@@ -42,45 +42,36 @@ _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 _CONDITIONAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("only_if", re.compile(r"\bonly\s+if\b")),
     (
-        "if_qualification",
-        re.compile(r"\bif\s+(?:i|we|you)\s+(?:can|could|may|get)\b|\bif\s+possible\b"),
-    ),
-    (
-        "conditional_clause",
+        "conditional_conjunction",
         re.compile(
-            r"\b(?:provided\s+(?:that)?|as\s+long\s+as|on\s+condition|unless|except|instead\s+of|subject\s+to)\b"
+            r"\b(?:if|unless|except|assuming|provided(?:\s+that)?|contingent|depending|"
+            r"depends|as\s+long\s+as|on\s+condition|subject\s+to|in\s+case|instead\s+of|"
+            r"once\s+my)\b"
         ),
     ),
     (
-        "but_restriction",
+        "contrastive_clause",
+        re.compile(r"\b(?:but|however|although|though)\b"),
+    ),
+    (
+        "duration_limit",
         re.compile(
-            r"\b(?:but\s+(?:only|i\s+(?:can|could|need|want|have|prefer)|not|maybe|earlier|later|shorter)|however|although|though)\b"
+            r"\b(?:(?:for|just|max(?:imum)?|up\s+to|at\s+most|only|about|around)\s+"
+            r"(?:an?|half\s+an?|\d+|one|two|three|four|five|six|seven|eight|nine|ten|"
+            r"eleven|twelve)\s+(?:hours?|hrs?|minutes?|mins?)|"
+            r"partial|half\s+(?:a\s+)?shift|half\s+the\s+shift|"
+            r"(?:first|last|remaining)\s+(?:\d+|one|two|three|four|five|six|seven|eight|half)"
+            r"\s+hours?)\b"
         ),
     ),
     (
-        "partial_hours",
+        "time_window_restriction",
         re.compile(
-            r"\b(?:partial|half\s+(?:a\s+)?shift|half\s+the\s+shift|(?:first|last)\s+(?:\d+|one|two|three|four|five|six|seven|eight)\s+hours?)\b"
-        ),
-    ),
-    (
-        "time_restriction",
-        re.compile(
-            r"\b(?:(?:can|could|will|available|work|cover)\s+only|only\s+(?:work|available|"
-            r"cover|take)|from\s+(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)?|noon|midnight)\s+"
-            r"(?:to|until|till|-)\s+(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)?|noon|midnight)"
-            r"(?:\s+only)?|(?:until|to|till|before|after)\s+"
-            r"(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)?|noon|midnight)\s+only|"
-            r"(?:mornings?|afternoons?|evenings?|nights?|weekends?|weekdays)\s+only|"
-            r"only\s+(?:mornings?|afternoons?|evenings?|nights?))\b"
-        ),
-    ),
-    (
-        "schedule_modification",
-        re.compile(
-            r"\b(?:can\s+start\s+at|start\s+later|leave\s+(?:early|by\s+\d)|need\s+to\s+leave|come\s+(?:in\s+)?late|arrive\s+late)\b"
+            r"\b(?:(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)|noon|midnight)|until\b|"
+            r"before\s+\d|after\s+\d|by\s+\d|start\s+at|start\s+later|"
+            r"leave\s+(?:early|by)|come\s+(?:in\s+)?late|arrive\s+late|"
+            r"mornings?|afternoons?|evenings?|nights?|weekends?|weekdays?)\b"
         ),
     ),
     (
@@ -119,6 +110,70 @@ _UNCONDITIONAL_ACCEPT_RE = re.compile(
 
 _ACCEPT_AFFIRMATION_RE = re.compile(
     r"\b(?:yes|accept|count\s+me\s+in|confirmed|works\s+for\s+me)\b"
+)
+
+# Strictly bounded vocabulary permitted inside an unambiguous unconditional ACCEPT reply.
+# Any reply introducing additional unrecognized tokens/qualifiers fails closed to UNCLEAR.
+_ACCEPT_ALLOWED_WORDS: frozenset[str] = frozenset(
+    {
+        "yes",
+        "yeah",
+        "yep",
+        "sure",
+        "ok",
+        "okay",
+        "i",
+        "i'll",
+        "i'm",
+        "we",
+        "accept",
+        "accepting",
+        "accepted",
+        "confirm",
+        "confirmed",
+        "confirming",
+        "take",
+        "taking",
+        "cover",
+        "covering",
+        "do",
+        "work",
+        "working",
+        "can",
+        "will",
+        "am",
+        "available",
+        "ready",
+        "willing",
+        "able",
+        "happy",
+        "glad",
+        "it",
+        "this",
+        "that",
+        "the",
+        "full",
+        "entire",
+        "whole",
+        "shift",
+        "offer",
+        "visit",
+        "assignment",
+        "to",
+        "and",
+        "count",
+        "me",
+        "in",
+        "works",
+        "for",
+        "great",
+        "thanks",
+        "thank",
+        "you",
+        "please",
+        "all",
+        "set",
+    }
 )
 
 _QUESTION_WORDS: tuple[str, ...] = (
@@ -264,8 +319,18 @@ def _deterministic_classify_reply(
             "Caregiver asked a clarifying question without unconditional acceptance.",
         )
 
-    # 5. Strictly unambiguous unconditional acceptance only.
+    # 5. Strictly unambiguous unconditional acceptance only (no unaccounted qualifying words).
     if _UNCONDITIONAL_ACCEPT_RE.search(lowered):
+        tokens = re.findall(r"[a-z']+|\d+", lowered)
+        unrecognized = [tok for tok in tokens if tok not in _ACCEPT_ALLOWED_WORDS]
+        if unrecognized:
+            return (
+                "UNCLEAR",
+                0.4,
+                [],
+                [],
+                "Reply contains additional qualifying terms outside unambiguous acceptance.",
+            )
         return (
             "ACCEPT",
             0.9,

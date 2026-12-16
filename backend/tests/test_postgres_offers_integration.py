@@ -564,10 +564,11 @@ def test_conditional_injection_expired_window_and_concurrent_double_response(
     race_offer = client.post(f"/api/v1/workflows/{wf_id2}/offers", headers=coord_headers).json()
 
     def _submit(idx: int) -> int:
+        reply = "Yes, I accept!" if idx == 1 else "Yes, I accept and can cover it."
         res = client.post(
             f"/api/v1/offers/{race_offer['id']}/simulate-response",
             headers=coord_headers,
-            json={"raw_simulated_text": f"Yes I accept ({idx})"},
+            json={"raw_simulated_text": reply},
         )
         return res.status_code
 
@@ -898,13 +899,61 @@ def test_negated_conditional_and_generated_conditions_privacy_in_postgres_and_ap
     partial_resp = client.post(
         f"/api/v1/offers/{offer2['id']}/simulate-response",
         headers=coord_headers,
-        json={"raw_simulated_text": "Yes, I can cover it from 8am to noon only."},
+        json={"raw_simulated_text": "Yes, I can cover the shift for two hours."},
     )
     assert partial_resp.status_code == 200
     assert partial_resp.json()["response"]["intent"] == "CONDITIONAL"
     assert partial_resp.json()["offer"]["status"] == "conditional"
     assert partial_resp.json()["workflow_status"] == "clarification_pending"
     assert partial_resp.json()["auto_assignment_created"] is False
+
+    # Verify general 'if' qualification with forced 0.99 ACCEPT stub stays in clarification_pending.
+    class _ForcedAcceptIfGateway:
+        def generate(self, request: object) -> LLMResponse:
+            payload = {
+                "intent": "ACCEPT",
+                "confidence": 0.99,
+                "conditions": [],
+                "questions": [],
+                "rationale": "Forced accept on if clause",
+            }
+            return LLMResponse(
+                provider="fake",
+                model="forced-accept-if-stub",
+                model_version="1",
+                text=json.dumps(payload),
+                parsed=payload,
+                usage=UsageMetadata(input_tokens=5, output_tokens=5, total_tokens=10),
+                request_id=str(uuid4()),
+                simulator_mode=True,
+            )
+
+    shift_if_id, cg_if_id, _ = _create_recovery_scenario(
+        engine, agency_id=agency_a_id, candidate_count=2
+    )
+    wf_if_id = _cancel_and_recover(
+        client, headers=coord_headers, shift_id=shift_if_id, caregiver_id=cg_if_id
+    )
+    offer_if = client.post(f"/api/v1/workflows/{wf_if_id}/offers", headers=coord_headers).json()
+    offer_if_id = UUID(offer_if["id"])
+    with Session(engine) as session:
+        if_outcome = OfferService(
+            session,
+            settings=settings,
+            llm_gateway=_ForcedAcceptIfGateway(),  # type: ignore[arg-type]
+        ).simulate_caregiver_response(
+            agency_id=agency_a_id,
+            offer_id=offer_if_id,
+            payload=SimulateCaregiverResponseRequest(
+                raw_simulated_text="I accept if my childcare works out."
+            ),
+            actor_id="coord:test",
+        )
+        assert if_outcome.response.intent == "CONDITIONAL"
+        assert if_outcome.offer.status == "conditional"
+        assert if_outcome.workflow_status == "clarification_pending"
+        assert if_outcome.response.structured_payload["guardrail_overridden"] is True
+        assert if_outcome.auto_assignment_created is False
 
     # 2. Stub gateway generating sensitive PII/PHI in `conditions`, `questions`, and `rationale`.
     class _LeakyConditionsGateway:
@@ -996,7 +1045,7 @@ def test_negated_conditional_and_generated_conditions_privacy_in_postgres_and_ap
             select(func.count())
             .select_from(ShiftAssignment)
             .where(
-                ShiftAssignment.shift_id.in_([shift_id, shift3_id]),
+                ShiftAssignment.shift_id.in_([shift_id, shift_if_id, shift3_id]),
                 ShiftAssignment.status == "confirmed",
             )
         )

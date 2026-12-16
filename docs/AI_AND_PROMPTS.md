@@ -93,9 +93,9 @@ Memory must have:
 
 Do not infer a stable preference from one interaction. Do not use memory to override current availability or mandatory policy.
 
-### Communication Simulator Privacy & Guardrail Policy (Milestone 5.1 & 5.1.1)
+### Communication Simulator Privacy & Guardrail Policy (Milestone 5.1, 5.1.1 & 5.1.2)
 - Both incoming simulated replies AND every LLM-generated free-text field (`conditions`, `questions`, `rationale`) are sanitized with `sanitize_simulator_text` / `sanitize_simulator_text_list` before prompt construction, database persistence (`caregiver_responses.raw_simulated_text`, `caregiver_responses.structured_payload`), agent traces (`agent_executions.output_json`), `workflow_events`, or API serialization (`[REDACTED_PHONE]`, `[REDACTED_ADDRESS]`, `[REDACTED_NAME]`, `[REDACTED_HEALTH_DETAIL]`, `[REDACTED_EMAIL]`, `[REDACTED_SSN]`). Regex scrubbing is not comprehensive HIPAA protection; only synthetic data is permitted.
-- `_deterministic_classify_reply()` uses a conservative layered acceptance gate: negated acceptances (`I do not accept`, `don't accept`, `won't accept`, `cannot accept`, `not willing`) resolve cleanly to `REJECT`/`UNCLEAR`, and partial-hour/time-window/conditional qualifications (`but only for the first four hours`, `only work mornings`, `8am to noon`, `if I can leave by 5pm`) resolve to `CONDITIONAL`/`UNCLEAR`. LLM `ACCEPT` output is accepted **only** when deterministic classification independently established `ACCEPT` (`guardrail_overridden=True` otherwise), regardless of model confidence score.
+- `_deterministic_classify_reply()` uses a structurally conservative layered acceptance gate: negated acceptances (`I do not accept`, `don't accept`, `won't accept`, `cannot accept`, `not willing`) resolve to `REJECT`/`UNCLEAR`; general conditionals (`if`, `unless`, `assuming`, `provided`, contrastive `but`/`however`, duration caps like `for two hours`/`for 90 minutes`/`first four hours`, clock windows like `8am to noon`, `mornings`) resolve to `CONDITIONAL`; and ANY reply containing extra words outside `_ACCEPT_ALLOWED_WORDS` fails closed to `UNCLEAR`. LLM `ACCEPT` output is accepted **only** when deterministic classification independently established `ACCEPT` (`guardrail_overridden=True` otherwise), regardless of model confidence score.
 
 ## 7. Model routing research
 

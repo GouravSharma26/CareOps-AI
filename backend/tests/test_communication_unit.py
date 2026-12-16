@@ -412,6 +412,10 @@ def test_conservative_accept_blocks_negated_and_partial_replies_under_forced_llm
         "Yes, I can cover it from 8am to noon only.",
         "I can take it if I can leave by 5pm.",
         "Yes, I can cover it from 8am to noon.",
+        "I accept if my childcare works out.",
+        "Yes, I can cover the shift for two hours.",
+        "Yes, I can cover the shift for 90 minutes.",
+        "I can take it assuming traffic is light.",
     ]
     for reply_text in conditional_cases:
         out, _ = agent.classify_caregiver_response(
@@ -424,9 +428,23 @@ def test_conservative_accept_blocks_negated_and_partial_replies_under_forced_llm
                 raw_simulated_text=reply_text,
             )
         )
-        assert out.intent in {"CONDITIONAL", "UNCLEAR"}, f"{reply_text!r} -> {out.intent}"
-        assert out.intent != "ACCEPT"
+        assert out.intent == "CONDITIONAL", f"{reply_text!r} -> {out.intent}"
         assert out.guardrail_overridden is True
+
+    # Novel unseen qualifiers outside unconditional acceptance vocabulary also stay non-ACCEPT.
+    novel_out, _ = agent.classify_caregiver_response(
+        ResponseClassificationInput(
+            agency_id=uuid4(),
+            workflow_id=str(uuid4()),
+            offer_id=uuid4(),
+            caregiver_id=uuid4(),
+            shift_external_ref="SHF-NOVEL",
+            raw_simulated_text="Yes, I accept once my car returns from repair.",
+        )
+    )
+    assert novel_out.intent in {"CONDITIONAL", "UNCLEAR"}
+    assert novel_out.intent != "ACCEPT"
+    assert novel_out.guardrail_overridden is True
 
     # Unconditional acceptance must continue working cleanly.
     ok_out, _ = agent.classify_caregiver_response(
