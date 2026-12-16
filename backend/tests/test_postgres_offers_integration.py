@@ -862,3 +862,142 @@ def test_forced_llm_accept_on_unclear_and_privacy_retention_in_postgres(
         assert resolved_accept.offer.status == "accepted"
         assert resolved_accept.workflow_status == "approval_pending"
         assert resolved_accept.auto_assignment_created is False
+
+
+def test_negated_conditional_and_generated_conditions_privacy_in_postgres_and_api(
+    offer_test_env: tuple[Engine, Settings, TestClient, dict[str, object]],
+) -> None:
+    """Verify REST API negation/partial boundaries & generated-condition scrubbing in Postgres."""
+    import json
+
+    from app.llm.schemas import LLMResponse, UsageMetadata
+    from app.models.workflow import AgentExecution, WorkflowEvent
+    from app.schemas.offer import SimulateCaregiverResponseRequest
+
+    engine, settings, client, ctx = offer_test_env
+    agency_a_id = UUID(str(ctx["agency_a_id"]))
+    coord_headers = _login_bearer(client, email="offer.admin@northstar.test", password=_ADMIN_PW)
+
+    # 1. REST API: negated acceptance resolves REJECT, partial hours stays clarification_pending.
+    shift_id, cg_id, _ = _create_recovery_scenario(engine, agency_id=agency_a_id, candidate_count=3)
+    wf_id = _cancel_and_recover(
+        client, headers=coord_headers, shift_id=shift_id, caregiver_id=cg_id
+    )
+    offer1 = client.post(f"/api/v1/workflows/{wf_id}/offers", headers=coord_headers).json()
+    neg_resp = client.post(
+        f"/api/v1/offers/{offer1['id']}/simulate-response",
+        headers=coord_headers,
+        json={"raw_simulated_text": "I do not accept this shift."},
+    )
+    assert neg_resp.status_code == 200
+    assert neg_resp.json()["response"]["intent"] == "REJECT"
+    assert neg_resp.json()["offer"]["status"] == "rejected"
+    assert neg_resp.json()["workflow_status"] == "response_received"
+
+    offer2 = client.post(f"/api/v1/workflows/{wf_id}/offers", headers=coord_headers).json()
+    partial_resp = client.post(
+        f"/api/v1/offers/{offer2['id']}/simulate-response",
+        headers=coord_headers,
+        json={"raw_simulated_text": "Yes, I can cover it from 8am to noon only."},
+    )
+    assert partial_resp.status_code == 200
+    assert partial_resp.json()["response"]["intent"] == "CONDITIONAL"
+    assert partial_resp.json()["offer"]["status"] == "conditional"
+    assert partial_resp.json()["workflow_status"] == "clarification_pending"
+    assert partial_resp.json()["auto_assignment_created"] is False
+
+    # 2. Stub gateway generating sensitive PII/PHI in `conditions`, `questions`, and `rationale`.
+    class _LeakyConditionsGateway:
+        def generate(self, request: object) -> LLMResponse:
+            payload = {
+                "intent": "CONDITIONAL",
+                "confidence": 0.91,
+                "conditions": [
+                    "Only if Client Clara Barton gets hydrocodone after stroke; 312 Oak Lane"
+                ],
+                "questions": ["Verify Dr. Kevin Park chemotherapy notes?"],
+                "rationale": "Caregiver requested partial hours for anxiety and pneumonia visit",
+            }
+            return LLMResponse(
+                provider="fake",
+                model="leaky-conditions-stub",
+                model_version="1",
+                text=json.dumps(payload),
+                parsed=payload,
+                usage=UsageMetadata(input_tokens=5, output_tokens=5, total_tokens=10),
+                request_id=str(uuid4()),
+                simulator_mode=True,
+            )
+
+    shift3_id, cg3_id, _ = _create_recovery_scenario(
+        engine, agency_id=agency_a_id, candidate_count=2
+    )
+    wf3_id = _cancel_and_recover(
+        client, headers=coord_headers, shift_id=shift3_id, caregiver_id=cg3_id
+    )
+    offer3 = client.post(f"/api/v1/workflows/{wf3_id}/offers", headers=coord_headers).json()
+    offer3_id = UUID(offer3["id"])
+
+    with Session(engine) as session:
+        outcome = OfferService(
+            session,
+            settings=settings,
+            llm_gateway=_LeakyConditionsGateway(),  # type: ignore[arg-type]
+        ).simulate_caregiver_response(
+            agency_id=agency_a_id,
+            offer_id=offer3_id,
+            payload=SimulateCaregiverResponseRequest(
+                raw_simulated_text=(
+                    "Yes, I accept, but I can only work mornings due to migraines "
+                    "and lisinopril prescription."
+                )
+            ),
+            actor_id="coord:test",
+        )
+        assert outcome.response.intent == "CONDITIONAL"
+        assert outcome.workflow_status == "clarification_pending"
+
+    get_offer3 = client.get(f"/api/v1/offers/{offer3_id}", headers=coord_headers)
+    assert get_offer3.status_code == 200
+    forbidden_fragments = (
+        "Clara Barton",
+        "hydrocodone",
+        "stroke",
+        "312 Oak Lane",
+        "Kevin Park",
+        "chemotherapy",
+        "anxiety",
+        "pneumonia",
+        "lisinopril",
+        "prescription",
+    )
+    with Session(engine) as session:
+        stored_resp = session.scalar(
+            select(CaregiverResponse).where(CaregiverResponse.offer_id == offer3_id)
+        )
+        assert stored_resp is not None
+        exec_rows = list(
+            session.scalars(
+                select(AgentExecution).where(AgentExecution.workflow_id == wf3_id)
+            ).all()
+        )
+        event_rows = list(
+            session.scalars(select(WorkflowEvent).where(WorkflowEvent.workflow_id == wf3_id)).all()
+        )
+        for fragment in forbidden_fragments:
+            assert fragment not in get_offer3.text
+            assert fragment not in stored_resp.raw_simulated_text
+            assert fragment not in str(stored_resp.structured_payload)
+            assert all(fragment not in str(row.output_json) for row in exec_rows)
+            assert all(fragment not in str(row.payload_json) for row in event_rows)
+
+        # Verify zero confirmed ShiftAssignments were created across all scenarios.
+        confirmed_cnt = session.scalar(
+            select(func.count())
+            .select_from(ShiftAssignment)
+            .where(
+                ShiftAssignment.shift_id.in_([shift_id, shift3_id]),
+                ShiftAssignment.status == "confirmed",
+            )
+        )
+        assert int(confirmed_cnt or 0) == 0

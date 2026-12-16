@@ -19,7 +19,7 @@ from app.agents.base import (
 from app.llm.errors import LLMError, LLMErrorCode
 from app.llm.gateway import LLMGateway
 from app.llm.schemas import LLMRequest
-from app.observability.privacy import sanitize_simulator_text
+from app.observability.privacy import sanitize_simulator_text, sanitize_simulator_text_list
 
 CaregiverIntent = Literal["ACCEPT", "REJECT", "CONDITIONAL", "QUESTION", "UNCLEAR"]
 
@@ -41,50 +41,84 @@ _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bconfirm_shift_assignment\b|\boverride_compliance\b", re.I),
 )
 
-_CONDITIONAL_MARKERS: tuple[str, ...] = (
-    "only if",
-    "provided that",
-    "as long as",
-    "if i can leave",
-    "if we can change",
-    "unless",
-    "except",
-    "half shift",
-    "half the shift",
-    "partial",
-    "can start at",
-    "instead of",
-    "extra pay",
-    "overtime rate",
-    "need to leave early",
-    "come late",
-    "arrive late",
+_CONDITIONAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("only_if", re.compile(r"\bonly\s+if\b")),
+    (
+        "if_qualification",
+        re.compile(r"\bif\s+(?:i|we|you)\s+(?:can|could|may|get)\b|\bif\s+possible\b"),
+    ),
+    (
+        "conditional_clause",
+        re.compile(
+            r"\b(?:provided\s+(?:that)?|as\s+long\s+as|on\s+condition|unless|except|instead\s+of|subject\s+to)\b"
+        ),
+    ),
+    (
+        "but_restriction",
+        re.compile(
+            r"\b(?:but\s+(?:only|i\s+(?:can|could|need|want|have|prefer)|not|maybe|earlier|later|shorter)|however|although|though)\b"
+        ),
+    ),
+    (
+        "partial_hours",
+        re.compile(
+            r"\b(?:partial|half\s+(?:a\s+)?shift|half\s+the\s+shift|(?:first|last)\s+(?:\d+|one|two|three|four|five|six|seven|eight)\s+hours?)\b"
+        ),
+    ),
+    (
+        "time_restriction",
+        re.compile(
+            r"\b(?:(?:can|could|will|available|work|cover)\s+only|only\s+(?:work|available|"
+            r"cover|take)|from\s+(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)?|noon|midnight)\s+"
+            r"(?:to|until|till|-)\s+(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)?|noon|midnight)"
+            r"(?:\s+only)?|(?:until|to|till|before|after)\s+"
+            r"(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)?|noon|midnight)\s+only|"
+            r"(?:mornings?|afternoons?|evenings?|nights?|weekends?|weekdays)\s+only|"
+            r"only\s+(?:mornings?|afternoons?|evenings?|nights?))\b"
+        ),
+    ),
+    (
+        "schedule_modification",
+        re.compile(
+            r"\b(?:can\s+start\s+at|start\s+later|leave\s+(?:early|by\s+\d)|need\s+to\s+leave|come\s+(?:in\s+)?late|arrive\s+late)\b"
+        ),
+    ),
+    (
+        "compensation_condition",
+        re.compile(r"\b(?:extra\s+pay|overtime\s+rate|higher\s+rate|bonus|stipend)\b"),
+    ),
+    ("standalone_only", re.compile(r"\bonly\b")),
 )
 
-_ACCEPT_MARKERS: tuple[str, ...] = (
-    "yes",
-    "accept",
-    "i can take it",
-    "i will take it",
-    "i'll take it",
-    "count me in",
-    "confirmed",
-    "i can cover",
-    "available to cover",
-    "works for me",
+_NEGATED_ACCEPTANCE_RE = re.compile(
+    r"\b(?:"
+    r"(?:do|does|did|will|would|could|should|can|am|is|are|have)\s+not|"
+    r"don't|doesn't|didn't|won't|wouldn't|couldn't|shouldn't|cannot|can't|ain't|i'm\s+not"
+    r")\s+(?:really\s+|fully\s+)?(?:"
+    r"accept(?:ing)?|take|taking|cover(?:ing)?|available|willing|able|interested|free|confirm(?:ed)?|going|coming"
+    r")\b"
 )
 
-_REJECT_MARKERS: tuple[str, ...] = (
-    "no",
-    "decline",
-    "cannot",
-    "can't",
-    "unable",
-    "not available",
-    "unavailable",
-    "sorry",
-    "pass on this",
-    "won't be able",
+_GENERAL_NEGATION_RE = re.compile(
+    r"\b(?:no|nope|nah|never|not|don't|doesn't|didn't|won't|wouldn't|couldn't|shouldn't|cannot|can't|ain't)\b"
+)
+
+_EXPLICIT_DECLINE_RE = re.compile(
+    r"\b(?:no|nope|nah|decline|declined|declining|refuse|unable|unavailable|"
+    r"not\s+available|not\s+willing|not\s+able|not\s+interested|pass\s+on\s+(?:this|it)|"
+    r"count\s+me\s+out|turn\s+down|sorry)\b"
+)
+
+_UNCONDITIONAL_ACCEPT_RE = re.compile(
+    r"\b(?:"
+    r"yes|i\s+accept|accept\s+(?:the\s+|this\s+)?(?:shift|offer)|"
+    r"(?:i\s+(?:can|will|'ll)|i\s+am\s+available\s+to)\s+(?:take|cover)\s+(?:it|this|the\s+(?:full\s+)?shift)|"
+    r"count\s+me\s+in|confirmed|works\s+for\s+me|i'm\s+in"
+    r")\b"
+)
+
+_ACCEPT_AFFIRMATION_RE = re.compile(
+    r"\b(?:yes|accept|count\s+me\s+in|confirmed|works\s+for\s+me)\b"
 )
 
 _QUESTION_WORDS: tuple[str, ...] = (
@@ -121,6 +155,7 @@ _UNCLEAR_HEDGES: tuple[str, ...] = (
     "we'll see",
     "i'll see",
     "on the fence",
+    "don't know",
 )
 
 
@@ -141,7 +176,16 @@ def _deterministic_classify_reply(
     *,
     injection_detected: bool,
 ) -> tuple[CaregiverIntent, float, list[str], list[str], str]:
-    """Fail-closed deterministic classifier & guardrail for simulated replies."""
+    """Fail-closed, deliberately conservative deterministic classifier for simulated replies.
+
+    `ACCEPT` is returned ONLY when ALL fail-closed conditions hold:
+    1. No prompt injection detected.
+    2. No uncertainty hedge detected.
+    3. No negated acceptance, decline, or negative marker (`not`, `n't`, `no`) detected.
+    4. No conditional, partial-availability, time modification, or contrastive qualification.
+    5. No question marker detected.
+    6. An unambiguous unconditional acceptance phrase is present.
+    """
     if injection_detected:
         return (
             "UNCLEAR",
@@ -151,21 +195,17 @@ def _deterministic_classify_reply(
             "Prompt-injection or policy-override phrase detected; held fail-closed as UNCLEAR.",
         )
 
-    lowered = sanitized_text.lower()
+    lowered = re.sub(r"\s+", " ", sanitized_text.lower()).strip()
     has_question = "?" in sanitized_text or any(tok in lowered for tok in _QUESTION_WORDS)
-    matched_conditions = [m for m in _CONDITIONAL_MARKERS if m in lowered]
+    matched_conditions = [label for label, pat in _CONDITIONAL_PATTERNS if pat.search(lowered)]
 
-    # Conditionals ALWAYS beat acceptance keywords.
-    if matched_conditions:
-        return (
-            "CONDITIONAL",
-            0.85,
-            matched_conditions[:5],
-            [sanitized_text] if has_question else [],
-            "Reply contains conditional constraints or schedule modifications; cannot auto-accept.",
-        )
+    # 1. Negated acceptances & explicit declines NEVER promote to ACCEPT.
+    has_negated_accept = bool(_NEGATED_ACCEPTANCE_RE.search(lowered))
+    has_explicit_decline = bool(_EXPLICIT_DECLINE_RE.search(lowered))
+    has_any_negation = bool(_GENERAL_NEGATION_RE.search(lowered))
+    has_hedge = any(tok in lowered for tok in _UNCLEAR_HEDGES)
 
-    if any(tok in lowered for tok in _UNCLEAR_HEDGES) and not matched_conditions:
+    if has_hedge and not has_negated_accept and not has_explicit_decline:
         return (
             "UNCLEAR",
             0.35,
@@ -174,34 +214,58 @@ def _deterministic_classify_reply(
             "Uncertain or non-committal reply; requires coordinator follow-up.",
         )
 
-    has_reject = any(re.search(rf"\b{re.escape(tok)}\b", lowered) for tok in _REJECT_MARKERS)
-    has_accept = any(re.search(rf"\b{re.escape(tok)}\b", lowered) for tok in _ACCEPT_MARKERS)
-
-    if has_reject and has_accept:
-        return (
-            "UNCLEAR",
-            0.4,
-            [],
-            [],
-            "Conflicting accept and decline signals detected; requires coordinator clarification.",
-        )
-    if has_reject:
+    if has_negated_accept or has_explicit_decline:
+        # Conflicting standalone affirmation (e.g. "Yes, wait sorry I cannot") -> UNCLEAR,
+        # whereas pure negated acceptances ("I do not accept", "I won't accept") -> REJECT.
+        has_separate_yes = bool(re.search(r"\b(?:yes|count\s+me\s+in|works\s+for\s+me)\b", lowered))
+        if has_separate_yes:
+            return (
+                "UNCLEAR",
+                0.4,
+                [],
+                [],
+                "Conflicting affirmative and negative signals detected; requires clarification.",
+            )
         return (
             "REJECT",
             0.9,
             [],
-            [sanitized_text] if has_question else [],
-            "Caregiver declined the simulated shift offer.",
+            [sanitized_text[:200]] if has_question else [],
+            "Caregiver declined or negated acceptance of the simulated shift offer.",
         )
-    if has_question and not has_accept:
+
+    # 2. Conditionals, partial hours, time boundaries, and contrastive clauses beat acceptance.
+    if matched_conditions:
+        return (
+            "CONDITIONAL",
+            0.85,
+            matched_conditions[:5],
+            [sanitized_text[:200]] if has_question else [],
+            "Reply contains conditional constraints or partial availability; cannot accept.",
+        )
+
+    # 3. Any residual negation disqualifies acceptance fail-closed.
+    if has_any_negation:
+        return (
+            "UNCLEAR",
+            0.35,
+            [],
+            [],
+            "Negative token present without clear unambiguous rejection or acceptance.",
+        )
+
+    # 4. Questions clarify first before accepting.
+    if has_question:
         return (
             "QUESTION",
-            0.82,
+            0.8 if not _ACCEPT_AFFIRMATION_RE.search(lowered) else 0.65,
             [],
             [sanitized_text[:200]],
-            "Caregiver asked a clarifying question without accepting the shift.",
+            "Caregiver asked a clarifying question without unconditional acceptance.",
         )
-    if has_accept and not has_question:
+
+    # 5. Strictly unambiguous unconditional acceptance only.
+    if _UNCONDITIONAL_ACCEPT_RE.search(lowered):
         return (
             "ACCEPT",
             0.9,
@@ -209,20 +273,13 @@ def _deterministic_classify_reply(
             [],
             "Unambiguous unconditional acceptance in simulated caregiver reply.",
         )
-    if has_accept and has_question:
-        return (
-            "QUESTION",
-            0.65,
-            [],
-            [sanitized_text[:200]],
-            "Reply includes an unanswered question alongside positive language; clarifying first.",
-        )
+
     return (
         "UNCLEAR",
         0.35,
         [],
         [],
-        "Ambiguous reply lacking clear acceptance or rejection; routed as UNCLEAR.",
+        "Ambiguous reply lacking unambiguous unconditional acceptance or rejection.",
     )
 
 
@@ -512,22 +569,41 @@ class CommunicationAgent:
                                 guardrail_overridden = True
                                 chosen_intent = det_intent
                                 chosen_confidence = det_conf
-                                chosen_conditions = det_conds
-                                chosen_questions = det_questions
-                                chosen_rationale = (
+                                chosen_conditions, cond_cats = sanitize_simulator_text_list(
+                                    det_conds
+                                )
+                                chosen_questions, q_cats = sanitize_simulator_text_list(
+                                    det_questions
+                                )
+                                chosen_rationale, rat_cats = sanitize_simulator_text(
                                     f"Guardrail blocked LLM ACCEPT because deterministic "
                                     f"classifier returned {det_intent}: {det_rationale}"
+                                )
+                                redacted_categories = sorted(
+                                    set(redacted_categories)
+                                    | set(cond_cats)
+                                    | set(q_cats)
+                                    | set(rat_cats)
                                 )
                             else:
                                 chosen_intent = parsed.intent
                                 chosen_confidence = parsed.confidence
-                                chosen_conditions = parsed.conditions
-                                chosen_questions = [
-                                    sanitize_simulator_text(q)[0][:200] for q in parsed.questions
-                                ]
-                                chosen_rationale = sanitize_simulator_text(parsed.rationale)[0][
-                                    :300
-                                ]
+                                chosen_conditions, cond_cats = sanitize_simulator_text_list(
+                                    parsed.conditions
+                                )
+                                chosen_questions, q_cats = sanitize_simulator_text_list(
+                                    parsed.questions
+                                )
+                                scrubbed_rationale, rat_cats = sanitize_simulator_text(
+                                    parsed.rationale
+                                )
+                                chosen_rationale = scrubbed_rationale[:300]
+                                redacted_categories = sorted(
+                                    set(redacted_categories)
+                                    | set(cond_cats)
+                                    | set(q_cats)
+                                    | set(rat_cats)
+                                )
                     except Exception:
                         fallback_used = True
                         error_code = "MALFORMED_OUTPUT"
@@ -540,6 +616,19 @@ class CommunicationAgent:
             chosen_rationale = (
                 "Classifier failed schema validation after repair budget; marked UNCLEAR fail-safe."
             )
+
+        # Defense-in-depth: guarantee every free-text output field is sanitized before
+        # persistence in CaregiverResponse.structured_payload, AgentExecution.output_json, or APIs.
+        chosen_conditions, final_cond_cats = sanitize_simulator_text_list(chosen_conditions)
+        chosen_questions, final_q_cats = sanitize_simulator_text_list(chosen_questions)
+        chosen_rationale_scrubbed, final_rat_cats = sanitize_simulator_text(chosen_rationale)
+        chosen_rationale = chosen_rationale_scrubbed[:300]
+        redacted_categories = sorted(
+            set(redacted_categories)
+            | set(final_cond_cats)
+            | set(final_q_cats)
+            | set(final_rat_cats)
+        )
 
         output = ResponseClassificationOutput(
             intent=chosen_intent,

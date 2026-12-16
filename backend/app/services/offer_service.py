@@ -715,6 +715,7 @@ class OfferService:
         if workflow is None:
             raise NotFoundError("Workflow linked to offer was not found")
 
+        scrubbed_reason, _ = sanitize_simulator_text(payload.reason)
         expired_offer = self._offers.transition_offer_atomic(
             agency_id=agency_id,
             offer_id=offer.id,
@@ -723,7 +724,7 @@ class OfferService:
             metadata_json={
                 **dict(offer.metadata_json or {}),
                 "expired_by": actor_id,
-                "expired_reason": payload.reason,
+                "expired_reason": scrubbed_reason,
             },
         )
         if expired_offer is None:
@@ -754,10 +755,10 @@ class OfferService:
             from_state=prev_wf_status,
             to_state=next_wf_status,
             node_name="communication",
-            summary=f"Simulated offer attempt #{offer.attempt_number} expired: {payload.reason}",
+            summary=f"Simulated offer attempt #{offer.attempt_number} expired: {scrubbed_reason}",
             payload_json={
                 "offer_id": str(offer.id),
-                "reason": payload.reason,
+                "reason": scrubbed_reason,
                 "remaining_candidates": len(untried),
                 "remaining_offer_attempts": remaining_attempts,
             },

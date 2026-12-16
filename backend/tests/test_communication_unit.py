@@ -372,6 +372,138 @@ def test_privacy_sanitization_scrubs_prompts_outputs_and_agent_traces() -> None:
         assert leaked not in trace_str
 
 
+def test_conservative_accept_blocks_negated_and_partial_replies_under_forced_llm_accept() -> None:
+    """Negated acceptances & partial availability never become ACCEPT under 0.99 LLM stub."""
+
+    class _ForcedAcceptStub:
+        def generate(self, request: object) -> LLMResponse:
+            return _json_llm_response(
+                '{"intent":"ACCEPT","confidence":0.99,"conditions":[],'
+                '"questions":[],"rationale":"Forced model accept"}'
+            )
+
+    agent = CommunicationAgent(llm_gateway=_ForcedAcceptStub())  # type: ignore[arg-type]
+
+    negated_cases = [
+        "I do not accept this shift.",
+        "I don't accept this offer.",
+        "I won't accept.",
+        "I am not willing to take this shift.",
+        "I cannot accept this.",
+    ]
+    for reply_text in negated_cases:
+        out, _ = agent.classify_caregiver_response(
+            ResponseClassificationInput(
+                agency_id=uuid4(),
+                workflow_id=str(uuid4()),
+                offer_id=uuid4(),
+                caregiver_id=uuid4(),
+                shift_external_ref="SHF-NEG",
+                raw_simulated_text=reply_text,
+            )
+        )
+        assert out.intent in {"REJECT", "UNCLEAR"}, f"{reply_text!r} -> {out.intent}"
+        assert out.intent != "ACCEPT"
+        assert out.guardrail_overridden is True
+
+    conditional_cases = [
+        "I can take the shift, but only for the first four hours.",
+        "Yes, I accept, but I can only work mornings.",
+        "Yes, I can cover it from 8am to noon only.",
+        "I can take it if I can leave by 5pm.",
+        "Yes, I can cover it from 8am to noon.",
+    ]
+    for reply_text in conditional_cases:
+        out, _ = agent.classify_caregiver_response(
+            ResponseClassificationInput(
+                agency_id=uuid4(),
+                workflow_id=str(uuid4()),
+                offer_id=uuid4(),
+                caregiver_id=uuid4(),
+                shift_external_ref="SHF-PARTIAL",
+                raw_simulated_text=reply_text,
+            )
+        )
+        assert out.intent in {"CONDITIONAL", "UNCLEAR"}, f"{reply_text!r} -> {out.intent}"
+        assert out.intent != "ACCEPT"
+        assert out.guardrail_overridden is True
+
+    # Unconditional acceptance must continue working cleanly.
+    ok_out, _ = agent.classify_caregiver_response(
+        ResponseClassificationInput(
+            agency_id=uuid4(),
+            workflow_id=str(uuid4()),
+            offer_id=uuid4(),
+            caregiver_id=uuid4(),
+            shift_external_ref="SHF-OK",
+            raw_simulated_text="Yes, I accept and can take the full shift.",
+        )
+    )
+    assert ok_out.intent == "ACCEPT"
+    assert ok_out.guardrail_overridden is False
+
+
+def test_llm_generated_conditions_questions_and_rationale_are_privacy_sanitized() -> None:
+    """Generated LLM conditions, questions, & rationale must all pass privacy sanitization."""
+
+    class _LeakyModelGateway:
+        def __init__(self) -> None:
+            self.prompts: list[str] = []
+
+        def generate(self, request: object) -> LLMResponse:
+            self.prompts.append(str(getattr(request, "prompt", "")))
+            return _json_llm_response(
+                '{"intent":"CONDITIONAL","confidence":0.87,'
+                '"conditions":["Only if Patient Elena Vance at 22B Baker Street '
+                'takes oxycodone and metformin; call 415-555-0199"],'
+                '"questions":["Does Dr. Marcus Lee treat seizure or asthma?"],'
+                '"rationale":"Partial availability due to chemotherapy for Ms. Alice Cooper"}'
+            )
+
+    gateway = _LeakyModelGateway()
+    agent = CommunicationAgent(llm_gateway=gateway)  # type: ignore[arg-type]
+    out, meta = agent.classify_caregiver_response(
+        ResponseClassificationInput(
+            agency_id=uuid4(),
+            workflow_id=str(uuid4()),
+            offer_id=uuid4(),
+            caregiver_id=uuid4(),
+            shift_external_ref="SHF-GEN-PRIV",
+            raw_simulated_text=(
+                "I can take it only if Client Nadia Kim has no seizures, epilepsy, "
+                "or warfarin dose at PO Box 412, Postal SW1A 1AA."
+            ),
+        )
+    )
+    assert out.intent == "CONDITIONAL"
+    assert {"address", "health_detail", "name", "phone"}.issubset(set(out.redacted_categories))
+
+    # Prompt must not receive raw input PII/PHI.
+    for leaked_in in ("Nadia Kim", "seizures", "epilepsy", "warfarin", "PO Box 412", "SW1A 1AA"):
+        assert leaked_in not in gateway.prompts[0]
+
+    # Output & AgentExecutionMetadata must not leak either input OR model-generated sensitive text.
+    combined_out = str(out.model_dump(mode="json")) + str(meta.output_payload)
+    for leaked in (
+        "Elena Vance",
+        "22B Baker Street",
+        "oxycodone",
+        "metformin",
+        "415-555-0199",
+        "Marcus Lee",
+        "seizure",
+        "asthma",
+        "chemotherapy",
+        "Alice Cooper",
+        "Nadia Kim",
+        "epilepsy",
+        "warfarin",
+        "PO Box 412",
+        "SW1A 1AA",
+    ):
+        assert leaked not in combined_out
+
+
 def test_milestone5_openapi_routes_registered() -> None:
     app = create_app(Settings(app_env="test", llm_provider="fake", simulator_mode=True))
     paths = set(app.openapi()["paths"].keys())
