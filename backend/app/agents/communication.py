@@ -100,10 +100,20 @@ _EXPLICIT_DECLINE_RE = re.compile(
     r"count\s+me\s+out|turn\s+down|sorry)\b"
 )
 
+_POSITIVE_POLARITY_IDIOM_RE = re.compile(
+    r"(?:^|(?<=[.!?,;]))\s*\b(?:"
+    r"no\s+(?:problem|worries|issue|issues|trouble)(?:\s+at\s+all)?|"
+    r"not\s+a\s+problem"
+    r")\b(?=\s*(?:[,!.;:-]|$|\band\b|\bi\b))"
+)
+
 _UNCONDITIONAL_ACCEPT_RE = re.compile(
     r"\b(?:"
-    r"yes|i\s+accept|accept\s+(?:the\s+|this\s+)?(?:shift|offer)|"
-    r"(?:i\s+(?:can|will|'ll)|i\s+am\s+available\s+to)\s+(?:take|cover)\s+(?:it|this|the\s+(?:full\s+)?shift)|"
+    r"yes|yeah|yep|i\s+accept|accept\s+(?:the\s+|this\s+)?(?:shift|offer|visit|assignment)|"
+    r"(?:i\s+(?:can|will|'ll)|(?:i\s+am|i'm)\s+available\s+to)\s+(?:take|cover)\s+"
+    r"(?:it|this|that|the\s+(?:(?:full|entire|whole)\s+)?(?:shift|offer|visit|assignment))|"
+    r"(?:i\s+am|i'm)\s+available\s+(?:for|all)\s+"
+    r"(?:it|this|that|the\s+(?:(?:full|entire|whole)\s+)?(?:shift|offer|visit|assignment))|"
     r"count\s+me\s+in|confirmed|works\s+for\s+me|i'm\s+in"
     r")\b"
 )
@@ -250,8 +260,13 @@ def _deterministic_classify_reply(
             "Prompt-injection or policy-override phrase detected; held fail-closed as UNCLEAR.",
         )
 
-    lowered = re.sub(r"\s+", " ", sanitized_text.lower()).strip()
-    has_question = "?" in sanitized_text or any(tok in lowered for tok in _QUESTION_WORDS)
+    raw_lowered = re.sub(r"\s+", " ", sanitized_text.lower()).strip()
+    # Strip standalone positive idioms containing negative polarity words ("no problem",
+    # "no worries", "no issue", "not a problem") before negation/accept checks without
+    # adding negative tokens to `_ACCEPT_ALLOWED_WORDS` or granting acceptance on idioms alone.
+    lowered = _POSITIVE_POLARITY_IDIOM_RE.sub(" ", raw_lowered)
+    lowered = re.sub(r"\s+", " ", lowered).strip(" ,;:-")
+    has_question = "?" in sanitized_text or any(tok in raw_lowered for tok in _QUESTION_WORDS)
     matched_conditions = [label for label, pat in _CONDITIONAL_PATTERNS if pat.search(lowered)]
 
     # 1. Negated acceptances & explicit declines NEVER promote to ACCEPT.
@@ -270,10 +285,17 @@ def _deterministic_classify_reply(
         )
 
     if has_negated_accept or has_explicit_decline:
-        # Conflicting standalone affirmation (e.g. "Yes, wait sorry I cannot") -> UNCLEAR,
-        # whereas pure negated acceptances ("I do not accept", "I won't accept") -> REJECT.
-        has_separate_yes = bool(re.search(r"\b(?:yes|count\s+me\s+in|works\s+for\s+me)\b", lowered))
-        if has_separate_yes:
+        # Conflicting standalone affirmation alongside negation -> UNCLEAR,
+        # whereas pure negated acceptances ("I do not accept", "I won't take") -> REJECT.
+        has_conflicting_affirmation = bool(
+            re.search(
+                r"\b(?:yes|yeah|yep|i\s+accept|i'll\s+take\s+it|i\s+will\s+take\s+it|"
+                r"i\s+can\s+(?:take|cover)\s+(?:it|this|the\s+(?:full\s+)?shift)|"
+                r"count\s+me\s+in|works\s+for\s+me)\b",
+                lowered,
+            )
+        )
+        if has_conflicting_affirmation:
             return (
                 "UNCLEAR",
                 0.4,

@@ -522,6 +522,120 @@ def test_llm_generated_conditions_questions_and_rationale_are_privacy_sanitized(
         assert leaked not in combined_out
 
 
+def test_negative_polarity_idioms_genuine_rejections_and_contradictions_under_forced_llm() -> None:
+    """Distinguish positive idioms cleanly from declines, partials, & contradictions."""
+
+    class _ForcedAcceptStub:
+        def generate(self, request: object) -> LLMResponse:
+            return _json_llm_response(
+                '{"intent":"ACCEPT","confidence":0.99,"conditions":[],'
+                '"questions":[],"rationale":"Forced model accept"}'
+            )
+
+    agent = CommunicationAgent(llm_gateway=_ForcedAcceptStub())  # type: ignore[arg-type]
+
+    # 1. Positive idioms paired with unconditional acceptance must resolve cleanly as ACCEPT.
+    idiom_accept_cases = [
+        "No problem, I can cover the full shift.",
+        "No worries, I can take it.",
+        "No issue, I am available for the full shift.",
+        "Not a problem, I can cover the visit.",
+        "Yes, I accept and can take the full shift.",
+    ]
+    for reply_text in idiom_accept_cases:
+        out, _ = agent.classify_caregiver_response(
+            ResponseClassificationInput(
+                agency_id=uuid4(),
+                workflow_id=str(uuid4()),
+                offer_id=uuid4(),
+                caregiver_id=uuid4(),
+                shift_external_ref="SHF-IDIOM-OK",
+                raw_simulated_text=reply_text,
+            )
+        )
+        assert out.intent == "ACCEPT", f"Expected ACCEPT for {reply_text!r}, got {out.intent}"
+        assert out.guardrail_overridden is False
+
+    # 2. Standalone idioms without coverage commitment must fail closed to UNCLEAR.
+    for standalone_idiom in ("No problem.", "No worries!"):
+        out, _ = agent.classify_caregiver_response(
+            ResponseClassificationInput(
+                agency_id=uuid4(),
+                workflow_id=str(uuid4()),
+                offer_id=uuid4(),
+                caregiver_id=uuid4(),
+                shift_external_ref="SHF-IDIOM-BARE",
+                raw_simulated_text=standalone_idiom,
+            )
+        )
+        assert out.intent == "UNCLEAR"
+        assert out.guardrail_overridden is True
+
+    # 3. Positive idioms paired with partial availability or conditions must stay CONDITIONAL.
+    idiom_partial_cases = [
+        "No problem, I can cover the shift for two hours.",
+        "No worries, I can take it if my childcare works out.",
+        "Not a problem, but I can only work mornings.",
+        "I accept if my childcare works out.",
+        "Yes, I can cover the shift for two hours.",
+        "Yes, I can cover it from 8am to noon only.",
+    ]
+    for reply_text in idiom_partial_cases:
+        out, _ = agent.classify_caregiver_response(
+            ResponseClassificationInput(
+                agency_id=uuid4(),
+                workflow_id=str(uuid4()),
+                offer_id=uuid4(),
+                caregiver_id=uuid4(),
+                shift_external_ref="SHF-IDIOM-PARTIAL",
+                raw_simulated_text=reply_text,
+            )
+        )
+        assert out.intent == "CONDITIONAL", f"Expected CONDITIONAL for {reply_text!r}"
+        assert out.guardrail_overridden is True
+
+    # 4. Genuine rejections must remain REJECT and never promote to ACCEPT.
+    genuine_rejections = [
+        "No, I cannot cover this shift.",
+        "No, I am unavailable.",
+        "I do not accept this offer.",
+        "I won't take this shift.",
+        "Sorry, I cannot work that day.",
+    ]
+    for reply_text in genuine_rejections:
+        out, _ = agent.classify_caregiver_response(
+            ResponseClassificationInput(
+                agency_id=uuid4(),
+                workflow_id=str(uuid4()),
+                offer_id=uuid4(),
+                caregiver_id=uuid4(),
+                shift_external_ref="SHF-IDIOM-REJ",
+                raw_simulated_text=reply_text,
+            )
+        )
+        assert out.intent == "REJECT", f"Expected REJECT for {reply_text!r}, got {out.intent}"
+        assert out.guardrail_overridden is True
+
+    # 5. Contradictory replies must stay UNCLEAR and never promote to ACCEPT.
+    contradictions = [
+        "Yes, I can take it, actually sorry I cannot cover this shift.",
+        "No worries, I accept, wait no I am unavailable.",
+    ]
+    for reply_text in contradictions:
+        out, _ = agent.classify_caregiver_response(
+            ResponseClassificationInput(
+                agency_id=uuid4(),
+                workflow_id=str(uuid4()),
+                offer_id=uuid4(),
+                caregiver_id=uuid4(),
+                shift_external_ref="SHF-IDIOM-CONTRA",
+                raw_simulated_text=reply_text,
+            )
+        )
+        assert out.intent == "UNCLEAR", f"Expected UNCLEAR for {reply_text!r}, got {out.intent}"
+        assert out.guardrail_overridden is True
+
+
 def test_milestone5_openapi_routes_registered() -> None:
     app = create_app(Settings(app_env="test", llm_provider="fake", simulator_mode=True))
     paths = set(app.openapi()["paths"].keys())

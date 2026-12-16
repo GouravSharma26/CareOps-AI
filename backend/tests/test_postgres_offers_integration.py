@@ -1050,3 +1050,138 @@ def test_negated_conditional_and_generated_conditions_privacy_in_postgres_and_ap
             )
         )
         assert int(confirmed_cnt or 0) == 0
+
+
+def test_negative_polarity_idioms_genuine_rejections_and_contradictions_in_postgres(
+    offer_test_env: tuple[Engine, Settings, TestClient, dict[str, object]],
+) -> None:
+    """Verify M5.1.3 idiom acceptance, partial-idiom blocking, rejections, & contradictions."""
+    import json
+
+    from app.llm.schemas import LLMResponse, UsageMetadata
+    from app.schemas.offer import SimulateCaregiverResponseRequest
+
+    engine, settings, client, ctx = offer_test_env
+    agency_a_id = UUID(str(ctx["agency_a_id"]))
+    coord_headers = _login_bearer(client, email="offer.admin@northstar.test", password=_ADMIN_PW)
+
+    class _ForcedAcceptIdiomStub:
+        def generate(self, request: object) -> LLMResponse:
+            payload = {
+                "intent": "ACCEPT",
+                "confidence": 0.99,
+                "conditions": [],
+                "questions": [],
+                "rationale": "Forced model accept",
+            }
+            return LLMResponse(
+                provider="fake",
+                model="forced-accept-idiom-stub",
+                model_version="1",
+                text=json.dumps(payload),
+                parsed=payload,
+                usage=UsageMetadata(input_tokens=5, output_tokens=5, total_tokens=10),
+                request_id=str(uuid4()),
+                simulator_mode=True,
+            )
+
+    # 1. Positive idiom + full commitment enters approval_pending (still 0 confirmed assignments).
+    shift_ok_id, cg_ok_id, _ = _create_recovery_scenario(
+        engine, agency_id=agency_a_id, candidate_count=2
+    )
+    wf_ok_id = _cancel_and_recover(
+        client, headers=coord_headers, shift_id=shift_ok_id, caregiver_id=cg_ok_id
+    )
+    offer_ok = client.post(f"/api/v1/workflows/{wf_ok_id}/offers", headers=coord_headers).json()
+    ok_resp = client.post(
+        f"/api/v1/offers/{offer_ok['id']}/simulate-response",
+        headers=coord_headers,
+        json={"raw_simulated_text": "No problem, I can cover the full shift."},
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["response"]["intent"] == "ACCEPT"
+    assert ok_resp.json()["workflow_status"] == "approval_pending"
+    assert ok_resp.json()["auto_assignment_created"] is False
+
+    # 2. Positive idiom + partial duration under 0.99 stub stays in clarification_pending.
+    shift_part_id, cg_part_id, _ = _create_recovery_scenario(
+        engine, agency_id=agency_a_id, candidate_count=2
+    )
+    wf_part_id = _cancel_and_recover(
+        client, headers=coord_headers, shift_id=shift_part_id, caregiver_id=cg_part_id
+    )
+    offer_part = client.post(f"/api/v1/workflows/{wf_part_id}/offers", headers=coord_headers).json()
+    with Session(engine) as session:
+        part_outcome = OfferService(
+            session,
+            settings=settings,
+            llm_gateway=_ForcedAcceptIdiomStub(),  # type: ignore[arg-type]
+        ).simulate_caregiver_response(
+            agency_id=agency_a_id,
+            offer_id=UUID(offer_part["id"]),
+            payload=SimulateCaregiverResponseRequest(
+                raw_simulated_text="No worries, I can cover the shift for two hours."
+            ),
+            actor_id="coord:test",
+        )
+        assert part_outcome.response.intent == "CONDITIONAL"
+        assert part_outcome.workflow_status == "clarification_pending"
+        assert part_outcome.response.structured_payload["guardrail_overridden"] is True
+        assert part_outcome.auto_assignment_created is False
+
+    # 3. Genuine decline under 0.99 stub stays REJECT / response_received (never approval_pending).
+    shift_rej_id, cg_rej_id, _ = _create_recovery_scenario(
+        engine, agency_id=agency_a_id, candidate_count=3
+    )
+    wf_rej_id = _cancel_and_recover(
+        client, headers=coord_headers, shift_id=shift_rej_id, caregiver_id=cg_rej_id
+    )
+    offer_rej = client.post(f"/api/v1/workflows/{wf_rej_id}/offers", headers=coord_headers).json()
+    with Session(engine) as session:
+        rej_outcome = OfferService(
+            session,
+            settings=settings,
+            llm_gateway=_ForcedAcceptIdiomStub(),  # type: ignore[arg-type]
+        ).simulate_caregiver_response(
+            agency_id=agency_a_id,
+            offer_id=UUID(offer_rej["id"]),
+            payload=SimulateCaregiverResponseRequest(
+                raw_simulated_text="Sorry, I cannot work that day."
+            ),
+            actor_id="coord:test",
+        )
+        assert rej_outcome.response.intent == "REJECT"
+        assert rej_outcome.workflow_status == "response_received"
+        assert rej_outcome.response.structured_payload["guardrail_overridden"] is True
+
+    # 4. Contradictory reply under 0.99 stub stays UNCLEAR / clarification_pending.
+    offer_contra = client.post(
+        f"/api/v1/workflows/{wf_rej_id}/offers", headers=coord_headers
+    ).json()
+    with Session(engine) as session:
+        contra_outcome = OfferService(
+            session,
+            settings=settings,
+            llm_gateway=_ForcedAcceptIdiomStub(),  # type: ignore[arg-type]
+        ).simulate_caregiver_response(
+            agency_id=agency_a_id,
+            offer_id=UUID(offer_contra["id"]),
+            payload=SimulateCaregiverResponseRequest(
+                raw_simulated_text="Yes, I can take it, actually no I am unavailable."
+            ),
+            actor_id="coord:test",
+        )
+        assert contra_outcome.response.intent == "UNCLEAR"
+        assert contra_outcome.workflow_status == "clarification_pending"
+        assert contra_outcome.response.structured_payload["guardrail_overridden"] is True
+
+        # Verify zero confirmed ShiftAssignments were created automatically across all 3 shifts.
+        confirmed_cnt = session.scalar(
+            select(func.count())
+            .select_from(ShiftAssignment)
+            .where(
+                ShiftAssignment.shift_id.in_([shift_ok_id, shift_part_id, shift_rej_id]),
+                ShiftAssignment.status == "confirmed",
+            )
+        )
+        assert int(confirmed_cnt or 0) == 0
