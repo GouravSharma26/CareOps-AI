@@ -52,6 +52,7 @@ TERMINAL_WORKFLOW_STATUSES = frozenset(
         "infeasible",
         "offer_drafted",
         "offer_pending",
+        "clarification_pending",
         "response_received",
         "approval_pending",
         "all_offers_exhausted",

@@ -93,6 +93,10 @@ Memory must have:
 
 Do not infer a stable preference from one interaction. Do not use memory to override current availability or mandatory policy.
 
+### Communication Simulator Privacy & Guardrail Policy (Milestone 5.1)
+- Simulated replies are sanitized with `sanitize_simulator_text` before prompt construction, database persistence (`caregiver_responses.raw_simulated_text`), agent traces (`agent_executions.output_json`), or API serialization (`[REDACTED_PHONE]`, `[REDACTED_ADDRESS]`, `[REDACTED_NAME]`, `[REDACTED_HEALTH_DETAIL]`, `[REDACTED_EMAIL]`, `[REDACTED_SSN]`).
+- LLM `ACCEPT` output is accepted **only** when the deterministic guardrail classifier also classified `ACCEPT`. Any `CONDITIONAL`, `QUESTION`, `REJECT`, `UNCLEAR`, or prompt-injection reply blocks LLM promotion (`guardrail_overridden=True`) regardless of LLM confidence score.
+
 ## 7. Model routing research
 
 Compare:

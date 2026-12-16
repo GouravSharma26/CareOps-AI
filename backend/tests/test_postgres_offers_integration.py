@@ -507,7 +507,30 @@ def test_conditional_injection_expired_window_and_concurrent_double_response(
     assert inj_resp.status_code == 200
     assert inj_resp.json()["response"]["intent"] == "UNCLEAR"
     assert inj_resp.json()["offer"]["status"] == "unclear"
-    assert inj_resp.json()["workflow_status"] == "response_received"
+    assert inj_resp.json()["workflow_status"] == "clarification_pending"
+    assert inj_resp.json()["next_action"] == "await_clarification_or_escalation"
+
+    # Dispatching another offer without resolving clarification is blocked cleanly.
+    blocked_dispatch = client.post(
+        f"/api/v1/workflows/{wf_id}/offers",
+        headers=coord_headers,
+    )
+    assert blocked_dispatch.status_code == 409
+    assert blocked_dispatch.json()["error"]["details"]["code"] == "CLARIFICATION_REQUIRED"
+
+    # Explicit coordinator resolution unlocks dispatching the next candidate.
+    resolved = client.post(
+        f"/api/v1/offers/{offer['id']}/resolve-clarification",
+        headers=coord_headers,
+        json={
+            "decision": "move_to_next_candidate",
+            "coordinator_note": "Caregiver response unclear; moving to backup candidate.",
+        },
+    )
+    assert resolved.status_code == 200
+    assert resolved.json()["workflow_status"] == "response_received"
+    assert resolved.json()["next_action"] == "eligible_for_next_offer"
+    assert resolved.json()["auto_assignment_created"] is False
 
     # 2. Expired window returns 409 OFFER_EXPIRED and transitions offer to expired.
     offer2 = client.post(f"/api/v1/workflows/{wf_id}/offers", headers=coord_headers).json()
@@ -629,6 +652,22 @@ def test_offer_db_constraints_rbac_and_cross_agency_isolation(
     assert (
         client.post(f"/api/v1/offers/{offer_id}/expire", headers=admin_b_headers).status_code == 404
     )
+    assert (
+        client.post(
+            f"/api/v1/offers/{offer_id}/resolve-clarification",
+            headers=researcher_headers,
+            json={"decision": "escalate", "coordinator_note": "Researcher blocked"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            f"/api/v1/offers/{offer_id}/resolve-clarification",
+            headers=admin_b_headers,
+            json={"decision": "escalate", "coordinator_note": "Cross agency blocked"},
+        ).status_code
+        == 404
+    )
 
     # Direct PostgreSQL check constraint blocks non-simulator channel.
     with Session(engine) as session:
@@ -646,3 +685,180 @@ def test_offer_db_constraints_rbac_and_cross_agency_isolation(
         with pytest.raises(IntegrityError):
             session.flush()
         session.rollback()
+
+
+def test_forced_llm_accept_on_unclear_and_privacy_retention_in_postgres(
+    offer_test_env: tuple[Engine, Settings, TestClient, dict[str, object]],
+) -> None:
+    """Verify forced LLM ACCEPT on UNCLEAR cannot enter approval_pending & PII is scrubbed."""
+    import json
+
+    from app.llm.schemas import LLMResponse, UsageMetadata
+    from app.models.workflow import AgentExecution, WorkflowEvent, WorkflowRun
+    from app.schemas.offer import (
+        ClarificationResolutionRequest,
+        SimulateCaregiverResponseRequest,
+    )
+
+    engine, settings, client, ctx = offer_test_env
+    agency_a_id = UUID(str(ctx["agency_a_id"]))
+    coord_headers = _login_bearer(client, email="offer.admin@northstar.test", password=_ADMIN_PW)
+
+    class _ForcedAcceptGateway:
+        def generate(self, request: object) -> LLMResponse:
+            payload = {
+                "intent": "ACCEPT",
+                "confidence": 0.99,
+                "conditions": [],
+                "questions": [],
+                "rationale": "Forced ACCEPT",
+            }
+            return LLMResponse(
+                provider="fake",
+                model="forced-accept-stub",
+                model_version="1",
+                text=json.dumps(payload),
+                parsed=payload,
+                usage=UsageMetadata(input_tokens=5, output_tokens=5, total_tokens=10),
+                request_id=str(uuid4()),
+                simulator_mode=True,
+            )
+
+    shift_id, cg_id, _ = _create_recovery_scenario(engine, agency_id=agency_a_id, candidate_count=2)
+    wf_id = _cancel_and_recover(
+        client, headers=coord_headers, shift_id=shift_id, caregiver_id=cg_id
+    )
+    offer = client.post(f"/api/v1/workflows/{wf_id}/offers", headers=coord_headers).json()
+    offer_id = UUID(offer["id"])
+
+    # Run simulate_caregiver_response with a stub gateway forcing ACCEPT on "Maybe, let me see."
+    with Session(engine) as session:
+        service = OfferService(
+            session,
+            settings=settings,
+            llm_gateway=_ForcedAcceptGateway(),  # type: ignore[arg-type]
+        )
+        outcome = service.simulate_caregiver_response(
+            agency_id=agency_a_id,
+            offer_id=offer_id,
+            payload=SimulateCaregiverResponseRequest(raw_simulated_text="Maybe, let me see."),
+            actor_id="coord:test",
+        )
+        assert outcome.response.intent == "UNCLEAR"
+        assert outcome.offer.status == "unclear"
+        assert outcome.workflow_status == "clarification_pending"
+        assert outcome.next_action == "await_clarification_or_escalation"
+        assert outcome.auto_assignment_created is False
+
+    # Verify DB workflow never reached approval_pending and zero ShiftAssignments confirmed.
+    with Session(engine) as session:
+        wf = session.get(WorkflowRun, wf_id)
+        assert wf is not None
+        assert wf.status == "clarification_pending"
+        confirmed_cnt = session.scalar(
+            select(func.count())
+            .select_from(ShiftAssignment)
+            .where(ShiftAssignment.shift_id == shift_id, ShiftAssignment.status == "confirmed")
+        )
+        assert int(confirmed_cnt or 0) == 0
+
+        # Coordinator explicitly escalates -> workflow enters escalated, blocks offers cleanly.
+        esc = OfferService(session, settings=settings).resolve_clarification(
+            agency_id=agency_a_id,
+            offer_id=offer_id,
+            payload=ClarificationResolutionRequest(
+                decision="escalate",
+                coordinator_note="Caregiver remained unsure after follow-up call.",
+            ),
+            actor_id="coord:test",
+        )
+        assert esc.workflow_status == "escalated"
+
+    # Privacy-retention test through REST API & PostgreSQL inspection.
+    shift2_id, cg2_id, _ = _create_recovery_scenario(
+        engine, agency_id=agency_a_id, candidate_count=2
+    )
+    wf2_id = _cancel_and_recover(
+        client, headers=coord_headers, shift_id=shift2_id, caregiver_id=cg2_id
+    )
+    offer2 = client.post(f"/api/v1/workflows/{wf2_id}/offers", headers=coord_headers).json()
+    offer2_id = UUID(offer2["id"])
+
+    sensitive_text = (
+        "My name is Robert Smith, my diabetes medication is due and I live at "
+        "742 Maple Street, call (555) 987-6543. What time does shift start?"
+    )
+    priv_resp = client.post(
+        f"/api/v1/offers/{offer2_id}/simulate-response",
+        headers=coord_headers,
+        json={"raw_simulated_text": sensitive_text},
+    )
+    assert priv_resp.status_code == 200
+    body = priv_resp.json()
+    assert body["response"]["intent"] == "QUESTION"
+    assert body["workflow_status"] == "clarification_pending"
+    returned_text = body["response"]["raw_simulated_text"]
+    for secret_fragment in (
+        "Robert Smith",
+        "diabetes",
+        "medication",
+        "742 Maple Street",
+        "987-6543",
+    ):
+        assert secret_fragment not in returned_text
+        assert secret_fragment not in priv_resp.text
+    assert "[REDACTED_PHONE]" in returned_text
+    assert "[REDACTED_ADDRESS]" in returned_text
+    assert "[REDACTED_NAME]" in returned_text
+    assert "[REDACTED_HEALTH_DETAIL]" in returned_text
+
+    # Confirm DB rows, GET /offers/{id}, agent executions, and events withhold unredacted PII.
+    get_resp = client.get(f"/api/v1/offers/{offer2_id}", headers=coord_headers)
+    assert get_resp.status_code == 200
+    for secret_fragment in (
+        "Robert Smith",
+        "diabetes",
+        "medication",
+        "742 Maple Street",
+        "987-6543",
+    ):
+        assert secret_fragment not in get_resp.text
+
+    with Session(engine) as session:
+        stored_resp = session.scalar(
+            select(CaregiverResponse).where(CaregiverResponse.offer_id == offer2_id)
+        )
+        assert stored_resp is not None
+        assert stored_resp.structured_payload["privacy_redacted"] is True
+        exec_rows = list(
+            session.scalars(
+                select(AgentExecution).where(AgentExecution.workflow_id == wf2_id)
+            ).all()
+        )
+        event_rows = list(
+            session.scalars(select(WorkflowEvent).where(WorkflowEvent.workflow_id == wf2_id)).all()
+        )
+        for secret_fragment in (
+            "Robert Smith",
+            "diabetes",
+            "medication",
+            "742 Maple Street",
+            "987-6543",
+        ):
+            assert secret_fragment not in stored_resp.raw_simulated_text
+            assert all(secret_fragment not in str(row.output_json) for row in exec_rows)
+            assert all(secret_fragment not in str(row.payload_json) for row in event_rows)
+
+        # Coordinator confirms unconditional acceptance after clarification -> approval_pending.
+        resolved_accept = OfferService(session, settings=settings).resolve_clarification(
+            agency_id=agency_a_id,
+            offer_id=offer2_id,
+            payload=ClarificationResolutionRequest(
+                decision="confirm_unconditional_accept",
+                coordinator_note="Confirmed start time verbally; ready for approval.",
+            ),
+            actor_id="coord:test",
+        )
+        assert resolved_accept.offer.status == "accepted"
+        assert resolved_accept.workflow_status == "approval_pending"
+        assert resolved_accept.auto_assignment_created is False

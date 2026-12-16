@@ -10,7 +10,9 @@ from app.api.v1.auth.dependencies import get_current_principal, require_roles
 from app.infrastructure.config import Settings, get_settings
 from app.observability.logging import correlation_id_ctx
 from app.schemas.offer import (
+    ClarificationResolutionRequest,
     ExpireOfferRequest,
+    OfferClarificationOutcomeResponse,
     OfferDetailResponse,
     OfferExpirationOutcomeResponse,
     OfferSimulationOutcomeResponse,
@@ -67,6 +69,24 @@ def expire_offer(
         agency_id=principal.agency_id,
         offer_id=offer_id,
         payload=payload or ExpireOfferRequest(),
+        actor_id=f"user:{principal.user_id}",
+        correlation_id=correlation_id_ctx.get(),
+    )
+
+
+@router.post("/{offer_id}/resolve-clarification", response_model=OfferClarificationOutcomeResponse)
+def resolve_offer_clarification(
+    offer_id: UUID,
+    payload: ClarificationResolutionRequest,
+    principal: AuthenticatedPrincipal = Depends(require_roles("admin", "coordinator")),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> OfferClarificationOutcomeResponse:
+    """Resolve a CONDITIONAL, QUESTION, or UNCLEAR reply explicitly by a coordinator."""
+    return OfferService(db, settings=settings).resolve_clarification(
+        agency_id=principal.agency_id,
+        offer_id=offer_id,
+        payload=payload,
         actor_id=f"user:{principal.user_id}",
         correlation_id=correlation_id_ctx.get(),
     )

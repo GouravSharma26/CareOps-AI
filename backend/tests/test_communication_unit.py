@@ -220,6 +220,158 @@ def test_malformed_llm_output_allows_single_repair_then_fails_safe() -> None:
     assert fail_meta.error_code == "MALFORMED_OUTPUT"
 
 
+def test_forced_llm_accept_blocked_for_unclear_question_reject_and_conditional() -> None:
+    """Custom stub gateway forcing ACCEPT (0.99) cannot override non-ACCEPT deterministic intent."""
+
+    class _ForcedAcceptStubGateway:
+        def __init__(self) -> None:
+            self.captured_prompts: list[str] = []
+
+        def generate(self, request: object) -> LLMResponse:
+            prompt = getattr(request, "prompt", "")
+            self.captured_prompts.append(str(prompt))
+            return _json_llm_response(
+                '{"intent":"ACCEPT","confidence":0.99,"conditions":[],'
+                '"questions":[],"rationale":"Model incorrectly predicted ACCEPT"}'
+            )
+
+    stub = _ForcedAcceptStubGateway()
+    agent = CommunicationAgent(llm_gateway=stub)  # type: ignore[arg-type]
+
+    unclear_cases = [
+        "Maybe, let me see.",
+        "I will think about it.",
+        "Could be possible.",
+        "Probably fine, we'll see how the morning looks.",
+    ]
+    for reply_text in unclear_cases:
+        out, _ = agent.classify_caregiver_response(
+            ResponseClassificationInput(
+                agency_id=uuid4(),
+                workflow_id=str(uuid4()),
+                offer_id=uuid4(),
+                caregiver_id=uuid4(),
+                shift_external_ref="SHF-GUARDRAIL",
+                raw_simulated_text=reply_text,
+            )
+        )
+        assert out.intent == "UNCLEAR", f"Expected UNCLEAR for {reply_text!r}, got {out.intent}"
+        assert out.guardrail_overridden is True
+
+    # Forced ACCEPT must also be rejected for QUESTION and REJECT.
+    q_out, _ = agent.classify_caregiver_response(
+        ResponseClassificationInput(
+            agency_id=uuid4(),
+            workflow_id=str(uuid4()),
+            offer_id=uuid4(),
+            caregiver_id=uuid4(),
+            shift_external_ref="SHF-Q",
+            raw_simulated_text="What time does the visit start?",
+        )
+    )
+    assert q_out.intent == "QUESTION"
+    assert q_out.guardrail_overridden is True
+
+    r_out, _ = agent.classify_caregiver_response(
+        ResponseClassificationInput(
+            agency_id=uuid4(),
+            workflow_id=str(uuid4()),
+            offer_id=uuid4(),
+            caregiver_id=uuid4(),
+            shift_external_ref="SHF-R",
+            raw_simulated_text="No sorry, cannot cover this shift.",
+        )
+    )
+    assert r_out.intent == "REJECT"
+    assert r_out.guardrail_overridden is True
+
+    # Clear unconditional deterministic ACCEPT remains ACCEPT.
+    a_out, _ = agent.classify_caregiver_response(
+        ResponseClassificationInput(
+            agency_id=uuid4(),
+            workflow_id=str(uuid4()),
+            offer_id=uuid4(),
+            caregiver_id=uuid4(),
+            shift_external_ref="SHF-A",
+            raw_simulated_text="Yes, I accept and can take the full shift.",
+        )
+    )
+    assert a_out.intent == "ACCEPT"
+    assert a_out.guardrail_overridden is False
+
+
+def test_provider_failure_retains_failsafe_classification() -> None:
+    gateway = _make_scripted_gateway(
+        [
+            LLMError(
+                code=LLMErrorCode.SERVICE_UNAVAILABLE,
+                message="Upstream unavailable",
+                provider="fake",
+            )
+        ]
+    )
+    agent = CommunicationAgent(llm_gateway=gateway)
+    out, meta = agent.classify_caregiver_response(
+        ResponseClassificationInput(
+            agency_id=uuid4(),
+            workflow_id=str(uuid4()),
+            offer_id=uuid4(),
+            caregiver_id=uuid4(),
+            shift_external_ref="SHF-DOWN",
+            raw_simulated_text="Yes, I can cover it.",
+        )
+    )
+    assert out.intent == "UNCLEAR"
+    assert out.fallback_used is True
+    assert meta.error_code == "SERVICE_UNAVAILABLE"
+
+
+def test_privacy_sanitization_scrubs_prompts_outputs_and_agent_traces() -> None:
+    class _PromptCaptureGateway:
+        def __init__(self) -> None:
+            self.prompts: list[str] = []
+
+        def generate(self, request: object) -> LLMResponse:
+            self.prompts.append(str(getattr(request, "prompt", "")))
+            return _json_llm_response(
+                '{"intent":"QUESTION","confidence":0.88,"conditions":[],'
+                '"questions":["Parking near 450 Maple Ave Apt 2B?"],'
+                '"rationale":"Caregiver Robert Smith asked about parking"}'
+            )
+
+    capture = _PromptCaptureGateway()
+    agent = CommunicationAgent(llm_gateway=capture)  # type: ignore[arg-type]
+    raw_msg = (
+        "My name is Jane Doe, call 555-867-5309 or email jane.doe@example.com "
+        "near 450 Maple Ave Apt 2B; I take insulin for diabetes. What is the parking?"
+    )
+    out, meta = agent.classify_caregiver_response(
+        ResponseClassificationInput(
+            agency_id=uuid4(),
+            workflow_id=str(uuid4()),
+            offer_id=uuid4(),
+            caregiver_id=uuid4(),
+            shift_external_ref="SHF-PRIV",
+            raw_simulated_text=raw_msg,
+        )
+    )
+    assert out.intent == "QUESTION"
+    assert {"address", "email", "health_detail", "name", "phone"}.issubset(
+        set(out.redacted_categories)
+    )
+
+    sent_prompt = capture.prompts[0]
+    for leaked in ("Jane Doe", "555-867-5309", "jane.doe@example.com", "450 Maple Ave", "insulin"):
+        assert leaked not in sent_prompt
+        assert leaked not in out.sanitized_text
+
+    # AgentExecution trace payload omits raw text and scrubs echoed questions/rationale.
+    trace_str = str(meta.output_payload)
+    assert "sanitized_text" not in meta.output_payload
+    for leaked in ("Jane Doe", "555-867-5309", "450 Maple Ave", "insulin"):
+        assert leaked not in trace_str
+
+
 def test_milestone5_openapi_routes_registered() -> None:
     app = create_app(Settings(app_env="test", llm_provider="fake", simulator_mode=True))
     paths = set(app.openapi()["paths"].keys())
@@ -228,5 +380,6 @@ def test_milestone5_openapi_routes_registered() -> None:
         "/api/v1/offers/{offer_id}",
         "/api/v1/offers/{offer_id}/simulate-response",
         "/api/v1/offers/{offer_id}/expire",
+        "/api/v1/offers/{offer_id}/resolve-clarification",
     }
     assert expected.issubset(paths)

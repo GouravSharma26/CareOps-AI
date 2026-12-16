@@ -34,6 +34,19 @@ OfferNextAction = Literal[
     "all_offers_exhausted",
 ]
 
+ClarificationDecision = Literal[
+    "move_to_next_candidate",
+    "confirm_unconditional_accept",
+    "escalate",
+]
+
+ClarificationNextAction = Literal[
+    "eligible_for_next_offer",
+    "await_human_approval",
+    "all_offers_exhausted",
+    "escalated",
+]
+
 
 class DispatchOfferRequest(BaseModel):
     """Request to draft and dispatch a simulated offer to a ranked eligible candidate."""
@@ -56,6 +69,13 @@ class ExpireOfferRequest(BaseModel):
 
     reason: str = Field(default="response_window_elapsed", min_length=2, max_length=200)
     auto_advance_next_candidate: bool = False
+
+
+class ClarificationResolutionRequest(BaseModel):
+    """Coordinator decision resolving a CONDITIONAL, QUESTION, or UNCLEAR reply."""
+
+    decision: ClarificationDecision
+    coordinator_note: str = Field(min_length=3, max_length=500)
 
 
 class CaregiverResponseRead(ORMBaseModel):
@@ -123,6 +143,18 @@ class OfferExpirationOutcomeResponse(BaseModel):
     expired_offer: OfferRead
     next_offer: OfferRead | None = None
     workflow_status: str
+    remaining_candidate_count: int
+    remaining_offer_attempts: int
+    auto_assignment_created: bool = False
+
+
+class OfferClarificationOutcomeResponse(BaseModel):
+    """Result after a coordinator explicitly resolves a clarification-pending offer."""
+
+    offer: OfferRead
+    workflow_status: str
+    decision: ClarificationDecision
+    next_action: ClarificationNextAction
     remaining_candidate_count: int
     remaining_offer_attempts: int
     auto_assignment_created: bool = False

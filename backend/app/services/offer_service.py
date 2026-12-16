@@ -17,6 +17,7 @@ from app.llm.gateway import LLMGateway
 from app.models.base import utc_now
 from app.models.offer import CaregiverResponse, Offer
 from app.models.workflow import AgentExecution, WorkflowRun, WorkflowTask
+from app.observability.privacy import sanitize_simulator_text
 from app.repositories.agency_repository import AgencyRepository
 from app.repositories.caregiver_repository import CaregiverRepository
 from app.repositories.offer_repository import OfferRepository
@@ -25,8 +26,11 @@ from app.repositories.shift_repository import ShiftRepository
 from app.repositories.workflow_repository import WorkflowRepository
 from app.schemas.offer import (
     CaregiverResponseRead,
+    ClarificationNextAction,
+    ClarificationResolutionRequest,
     DispatchOfferRequest,
     ExpireOfferRequest,
+    OfferClarificationOutcomeResponse,
     OfferDetailResponse,
     OfferExpirationOutcomeResponse,
     OfferNextAction,
@@ -356,10 +360,36 @@ class OfferService:
         if workflow is None:
             raise NotFoundError("Workflow not found")
 
+        if workflow.status == "clarification_pending":
+            raise ConflictError(
+                "Workflow is awaiting coordinator clarification resolution before dispatching "
+                "another offer",
+                details={
+                    "code": "CLARIFICATION_REQUIRED",
+                    "workflow_status": workflow.status,
+                },
+            )
         if workflow.status not in ELIGIBLE_WORKFLOW_STATUSES_FOR_OFFER:
             raise ConflictError(
                 f"Workflow in status '{workflow.status}' cannot dispatch a new offer",
                 details={"workflow_status": workflow.status},
+            )
+        existing_offers = self._offers.list_by_workflow(
+            agency_id=agency_id, workflow_id=workflow.id
+        )
+        unresolved = [
+            o
+            for o in existing_offers
+            if o.status in {"conditional", "unclear"}
+            and not bool((o.metadata_json or {}).get("clarification_resolved"))
+        ]
+        if unresolved:
+            raise ConflictError(
+                "Existing conditional/unclear offer must be explicitly resolved by a coordinator",
+                details={
+                    "code": "CLARIFICATION_REQUIRED",
+                    "offer_id": str(unresolved[-1].id),
+                },
             )
         if self._offers.get_accepted_for_workflow(agency_id=agency_id, workflow_id=workflow.id):
             raise ConflictError("Workflow already has an accepted offer awaiting human approval")
@@ -526,9 +556,10 @@ class OfferService:
                 next_wf_status = "response_received"
                 next_action = "eligible_for_next_offer"
         else:
-            next_wf_status = "response_received"
+            next_wf_status = "clarification_pending"
             next_action = "await_clarification_or_escalation"
 
+        clarification_required = next_offer_status in {"conditional", "unclear"}
         updated_offer = self._offers.transition_offer_atomic(
             agency_id=agency_id,
             offer_id=offer.id,
@@ -540,22 +571,30 @@ class OfferService:
                 "response_actor_id": actor_id,
                 "classified_intent": classification.intent,
                 "next_action": next_action,
+                "clarification_required": clarification_required,
+                "clarification_resolved": False if clarification_required else True,
             },
         )
         if updated_offer is None:
             self._session.rollback()
             raise ConflictError("Concurrent update detected while recording caregiver response")
 
+        scrubbed_text = (
+            classification.sanitized_text or sanitize_simulator_text(payload.raw_simulated_text)[0]
+        )
         response_row = CaregiverResponse(
             agency_id=agency_id,
             offer_id=offer.id,
             caregiver_id=offer.caregiver_id,
-            raw_simulated_text=payload.raw_simulated_text,
+            raw_simulated_text=scrubbed_text,
             intent=classification.intent,
             structured_payload={
                 "conditions": classification.conditions,
                 "questions": classification.questions,
                 "rationale": classification.rationale,
+                "redacted_categories": classification.redacted_categories,
+                "privacy_redacted": bool(classification.redacted_categories),
+                "retention_policy": "simulator_scrubbed_no_unnecessary_pii",
                 "injection_detected": classification.injection_detected,
                 "guardrail_overridden": classification.guardrail_overridden,
                 "fallback_used": classification.fallback_used,
@@ -751,6 +790,131 @@ class OfferService:
             expired_offer=OfferRead.model_validate(cast(Any, expired_offer)),
             next_offer=next_offer_read,
             workflow_status=workflow.status,
+            remaining_candidate_count=len(untried),
+            remaining_offer_attempts=remaining_attempts,
+            auto_assignment_created=False,
+        )
+
+    def resolve_clarification(
+        self,
+        *,
+        agency_id: UUID,
+        offer_id: UUID,
+        payload: ClarificationResolutionRequest,
+        actor_id: str,
+        correlation_id: str | None = None,
+    ) -> OfferClarificationOutcomeResponse:
+        """Explicitly resolve a CONDITIONAL, QUESTION, or UNCLEAR offer by a coordinator."""
+        self._ensure_simulator_mode()
+
+        offer = self._offers.get_by_id_for_update(agency_id=agency_id, offer_id=offer_id)
+        if offer is None:
+            raise NotFoundError("Offer not found")
+        if offer.status not in {"conditional", "unclear"}:
+            raise ConflictError(
+                f"Only conditional or unclear offers can resolve clarification "
+                f"(status='{offer.status}')",
+                details={"offer_status": offer.status},
+            )
+        if bool((offer.metadata_json or {}).get("clarification_resolved")):
+            raise ConflictError("Clarification for this offer has already been resolved")
+
+        workflow = self._workflows.get_by_id(agency_id=agency_id, workflow_id=offer.workflow_id)
+        if workflow is None:
+            raise NotFoundError("Workflow linked to offer was not found")
+        if workflow.status != "clarification_pending":
+            raise ConflictError(
+                f"Workflow is in status '{workflow.status}', expected 'clarification_pending'",
+                details={"workflow_status": workflow.status},
+            )
+
+        max_attempts = int(
+            (offer.metadata_json or {}).get("max_offer_attempts", DEFAULT_MAX_OFFER_ATTEMPTS)
+        )
+        untried = self._untried_candidate_ids(
+            agency_id=agency_id,
+            workflow_id=workflow.id,
+            recommendation_id=workflow.recommendation_id,
+        )
+        remaining_attempts = max(0, max_attempts - offer.attempt_number)
+        exhausted = len(untried) == 0 or remaining_attempts == 0
+        scrubbed_note, _ = sanitize_simulator_text(payload.coordinator_note)
+
+        next_action: ClarificationNextAction
+        if payload.decision == "move_to_next_candidate":
+            next_offer_status = offer.status
+            next_wf_status = "all_offers_exhausted" if exhausted else "response_received"
+            next_action = "all_offers_exhausted" if exhausted else "eligible_for_next_offer"
+        elif payload.decision == "confirm_unconditional_accept":
+            if self._offers.get_accepted_for_workflow(agency_id=agency_id, workflow_id=workflow.id):
+                raise ConflictError(
+                    "Workflow already has an accepted offer awaiting human approval"
+                )
+            next_offer_status = "accepted"
+            next_wf_status = "approval_pending"
+            next_action = "await_human_approval"
+        else:
+            next_offer_status = offer.status
+            next_wf_status = "escalated"
+            next_action = "escalated"
+
+        try:
+            updated_offer = self._offers.transition_offer_atomic(
+                agency_id=agency_id,
+                offer_id=offer.id,
+                expected_version=offer.version,
+                to_status=next_offer_status,
+                metadata_json={
+                    **dict(offer.metadata_json or {}),
+                    "clarification_required": False,
+                    "clarification_resolved": True,
+                    "clarification_decision": payload.decision,
+                    "clarification_resolved_by": actor_id,
+                    "clarification_resolved_at": utc_now().isoformat(),
+                    "clarification_note": scrubbed_note,
+                    "next_action": next_action,
+                },
+            )
+        except IntegrityError as exc:
+            self._session.rollback()
+            raise ConflictError("Conflicting offer resolution detected") from exc
+
+        if updated_offer is None:
+            self._session.rollback()
+            raise ConflictError("Concurrent update detected while resolving clarification")
+
+        prev_wf_status = workflow.status
+        workflow.status = next_wf_status
+        workflow.current_node = (
+            "approval_gate" if next_wf_status == "approval_pending" else "communication"
+        )
+        workflow.version += 1
+        self._workflows.record_event(
+            agency_id=agency_id,
+            workflow_id=workflow.id,
+            event_type="OFFER_CLARIFICATION_RESOLVED",
+            from_state=prev_wf_status,
+            to_state=next_wf_status,
+            node_name="communication",
+            summary=(
+                f"Coordinator resolved clarification for attempt #{offer.attempt_number}: "
+                f"{payload.decision} -> {next_wf_status}"
+            ),
+            payload_json={
+                "offer_id": str(offer.id),
+                "decision": payload.decision,
+                "next_action": next_action,
+                "resolved_by": actor_id,
+                "auto_assignment_created": False,
+            },
+            correlation_id=correlation_id,
+        )
+        self._session.commit()
+        return OfferClarificationOutcomeResponse(
+            offer=OfferRead.model_validate(updated_offer),
+            workflow_status=workflow.status,
+            decision=payload.decision,
+            next_action=next_action,
             remaining_candidate_count=len(untried),
             remaining_offer_attempts=remaining_attempts,
             auto_assignment_created=False,

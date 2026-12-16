@@ -71,6 +71,10 @@ The prototype does not establish legal/regulatory compliance. Do not claim HIPAA
 
 - Record privileged actions and approvals.
 - Avoid recording raw sensitive text when not required.
+- **Simulator data-retention and redaction policy (Milestone 5.1)**:
+  - Outbound simulated offers (`offers`) and inbound simulated caregiver replies (`caregiver_responses`) are synthetic-only (`channel IN ('simulator')`).
+  - Before prompt construction, PostgreSQL persistence, agent trace emission, or API serialization, `sanitize_simulator_text` (`backend/app/observability/privacy.py`) scrubs embedded credentials/API keys, SSNs (`[REDACTED_SSN]`), emails (`[REDACTED_EMAIL]`), phone numbers (`[REDACTED_PHONE]`), street addresses (`[REDACTED_ADDRESS]`), contextual person names (`[REDACTED_NAME]`), and health/clinical details (`[REDACTED_HEALTH_DETAIL]`).
+  - `caregiver_responses.raw_simulated_text` retains only the scrubbed representation (with `structured_payload.redacted_categories` and `retention_policy="simulator_scrubbed_no_unnecessary_pii"`), while `agent_executions.output_json` and `workflow_events.payload_json` omit raw reply echoes altogether.
 - Define configurable retention for synthetic data and logs.
 - Make audit events append-only at application level.
 - Never allow agents to delete or rewrite audit history.

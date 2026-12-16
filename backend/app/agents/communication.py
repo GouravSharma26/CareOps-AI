@@ -19,7 +19,7 @@ from app.agents.base import (
 from app.llm.errors import LLMError, LLMErrorCode
 from app.llm.gateway import LLMGateway
 from app.llm.schemas import LLMRequest
-from app.observability.logging import redact_sensitive_text
+from app.observability.privacy import sanitize_simulator_text
 
 CaregiverIntent = Literal["ACCEPT", "REJECT", "CONDITIONAL", "QUESTION", "UNCLEAR"]
 
@@ -103,16 +103,37 @@ _QUESTION_WORDS: tuple[str, ...] = (
 )
 
 
-def _sanitize_untrusted_reply(raw_text: str) -> tuple[str, bool]:
-    """Strip delimiter markers and flag obvious prompt-injection attempts."""
-    redacted = redact_sensitive_text(raw_text).strip()
+_UNCLEAR_HEDGES: tuple[str, ...] = (
+    "hmm",
+    "maybe",
+    "not sure",
+    "not certain",
+    "idk",
+    "let me think",
+    "let me see",
+    "think about",
+    "could be",
+    "possible",
+    "possibly",
+    "might be",
+    "might take",
+    "might cover",
+    "we'll see",
+    "i'll see",
+    "on the fence",
+)
+
+
+def _sanitize_untrusted_reply(raw_text: str) -> tuple[str, bool, list[str]]:
+    """Strip PII/sensitive details & delimiter markers and flag prompt-injection attempts."""
+    redacted, redacted_categories = sanitize_simulator_text(raw_text)
     injection_detected = any(pattern.search(redacted) for pattern in _INJECTION_PATTERNS)
     neutralized = (
         redacted.replace("[UNTRUSTED_CAREGIVER_REPLY_START]", "[redacted_marker]")
         .replace("[UNTRUSTED_CAREGIVER_REPLY_END]", "[redacted_marker]")
         .replace("```", "'''")
     )
-    return neutralized, injection_detected
+    return neutralized, injection_detected, redacted_categories
 
 
 def _deterministic_classify_reply(
@@ -144,10 +165,7 @@ def _deterministic_classify_reply(
             "Reply contains conditional constraints or schedule modifications; cannot auto-accept.",
         )
 
-    if (
-        any(tok in lowered for tok in ("hmm", "maybe", "not sure", "idk", "let me think"))
-        and not matched_conditions
-    ):
+    if any(tok in lowered for tok in _UNCLEAR_HEDGES) and not matched_conditions:
         return (
             "UNCLEAR",
             0.35,
@@ -268,6 +286,8 @@ class ResponseClassificationOutput(BaseModel):
     conditions: list[str] = Field(default_factory=list)
     questions: list[str] = Field(default_factory=list)
     rationale: str
+    sanitized_text: str = ""
+    redacted_categories: list[str] = Field(default_factory=list)
     injection_detected: bool = False
     guardrail_overridden: bool = False
     fallback_used: bool = False
@@ -343,7 +363,7 @@ class CommunicationAgent:
     ) -> tuple[ResponseClassificationOutput, AgentExecutionMetadata]:
         """Classify untrusted simulated reply into typed intent with fail-closed guardrails."""
         started = perf_counter()
-        sanitized_text, injection_detected = _sanitize_untrusted_reply(
+        sanitized_text, injection_detected, redacted_categories = _sanitize_untrusted_reply(
             input_data.raw_simulated_text
         )
         input_hash = compute_canonical_input_hash(
@@ -354,6 +374,7 @@ class CommunicationAgent:
                 "shift_external_ref": input_data.shift_external_ref,
                 "text_length": len(sanitized_text),
                 "injection_detected": injection_detected,
+                "redacted_categories": redacted_categories,
                 "use_llm_classifier": input_data.use_llm_classifier,
             }
         )
@@ -369,6 +390,8 @@ class CommunicationAgent:
                     "Prompt-injection or instruction-override pattern detected in reply; "
                     "classified fail-closed as UNCLEAR."
                 ),
+                sanitized_text=sanitized_text,
+                redacted_categories=redacted_categories,
                 injection_detected=True,
                 guardrail_overridden=True,
                 fallback_used=False,
@@ -385,7 +408,7 @@ class CommunicationAgent:
                 model_name=output.model_name,
                 prompt_version=output.prompt_version,
                 input_hash=input_hash,
-                output_payload=output.model_dump(mode="json"),
+                output_payload=output.model_dump(mode="json", exclude={"sanitized_text"}),
                 status="completed",
                 latency_ms=elapsed_ms,
                 token_usage={},
@@ -482,29 +505,29 @@ class CommunicationAgent:
                         else:
                             provider = response.provider
                             model_name = response.model
-                            # Apply hard non-acceptance guardrail over LLM output:
-                            # never permit LLM ACCEPT when deterministic guardrail saw
-                            # conditional clauses, questions, or clear rejection.
-                            if parsed.intent == "ACCEPT" and det_intent in {
-                                "CONDITIONAL",
-                                "REJECT",
-                                "QUESTION",
-                            }:
+                            # Strict non-acceptance guardrail: LLM ACCEPT is permitted ONLY when
+                            # deterministic classification already classified ACCEPT.
+                            # Confidence scores must never bypass this policy.
+                            if parsed.intent == "ACCEPT" and det_intent != "ACCEPT":
                                 guardrail_overridden = True
                                 chosen_intent = det_intent
                                 chosen_confidence = det_conf
                                 chosen_conditions = det_conds
                                 chosen_questions = det_questions
                                 chosen_rationale = (
-                                    f"Guardrail downgraded LLM ACCEPT to {det_intent}: "
-                                    f"{det_rationale}"
+                                    f"Guardrail blocked LLM ACCEPT because deterministic "
+                                    f"classifier returned {det_intent}: {det_rationale}"
                                 )
                             else:
                                 chosen_intent = parsed.intent
                                 chosen_confidence = parsed.confidence
                                 chosen_conditions = parsed.conditions
-                                chosen_questions = parsed.questions
-                                chosen_rationale = parsed.rationale
+                                chosen_questions = [
+                                    sanitize_simulator_text(q)[0][:200] for q in parsed.questions
+                                ]
+                                chosen_rationale = sanitize_simulator_text(parsed.rationale)[0][
+                                    :300
+                                ]
                     except Exception:
                         fallback_used = True
                         error_code = "MALFORMED_OUTPUT"
@@ -524,6 +547,8 @@ class CommunicationAgent:
             conditions=chosen_conditions,
             questions=chosen_questions,
             rationale=chosen_rationale,
+            sanitized_text=sanitized_text,
+            redacted_categories=redacted_categories,
             injection_detected=injection_detected,
             guardrail_overridden=guardrail_overridden,
             fallback_used=fallback_used,
@@ -540,7 +565,7 @@ class CommunicationAgent:
             model_name=output.model_name,
             prompt_version=output.prompt_version,
             input_hash=input_hash,
-            output_payload=output.model_dump(mode="json"),
+            output_payload=output.model_dump(mode="json", exclude={"sanitized_text"}),
             status="completed",
             latency_ms=elapsed_ms,
             token_usage=token_usage,
