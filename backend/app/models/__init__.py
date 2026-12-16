@@ -7,6 +7,7 @@ from app.models.caregiver import Caregiver
 from app.models.client import Client
 from app.models.credential import Credential
 from app.models.idempotency import IdempotencyRecord
+from app.models.offer import CaregiverResponse, Offer
 from app.models.scheduling import SchedulingRecommendation, ShiftCredentialRequirement
 from app.models.seed_run import SeedRun
 from app.models.shift import Shift, ShiftAssignment, ShiftRequirement
@@ -27,10 +28,12 @@ __all__ = [
     "Base",
     "Caregiver",
     "CaregiverAvailability",
+    "CaregiverResponse",
     "CaregiverSkill",
     "Client",
     "Credential",
     "IdempotencyRecord",
+    "Offer",
     "SchedulingRecommendation",
     "SeedRun",
     "Shift",

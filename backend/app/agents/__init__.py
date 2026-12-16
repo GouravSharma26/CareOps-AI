@@ -10,6 +10,13 @@ from app.agents.caregiver_matching import (
     CaregiverMatchingInput,
     CaregiverMatchingOutput,
 )
+from app.agents.communication import (
+    CommunicationAgent,
+    OfferDraftInput,
+    OfferDraftOutput,
+    ResponseClassificationInput,
+    ResponseClassificationOutput,
+)
 from app.agents.compliance import (
     ComplianceAgent,
     ComplianceAgentInput,
@@ -34,9 +41,14 @@ __all__ = [
     "CaregiverMatchingAgent",
     "CaregiverMatchingInput",
     "CaregiverMatchingOutput",
+    "CommunicationAgent",
     "ComplianceAgent",
     "ComplianceAgentInput",
     "ComplianceAgentOutput",
+    "OfferDraftInput",
+    "OfferDraftOutput",
+    "ResponseClassificationInput",
+    "ResponseClassificationOutput",
     "SchedulingOptimizationAgent",
     "SchedulingOptimizerInput",
     "SchedulingOptimizerOutput",

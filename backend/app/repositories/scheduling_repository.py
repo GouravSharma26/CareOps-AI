@@ -225,3 +225,16 @@ class SchedulingRepository:
             .offset(offset)
         )
         return list(self._session.scalars(stmt)), total
+
+    def get_recommendation_by_id(
+        self,
+        *,
+        agency_id: UUID,
+        recommendation_id: UUID,
+    ) -> SchedulingRecommendation | None:
+        """Return one agency-scoped recommendation snapshot by ID."""
+        stmt = select(SchedulingRecommendation).where(
+            SchedulingRecommendation.agency_id == agency_id,
+            SchedulingRecommendation.id == recommendation_id,
+        )
+        return self._session.scalar(stmt)

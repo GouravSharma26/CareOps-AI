@@ -45,7 +45,18 @@ from app.services.errors import ConflictError, NotFoundError
 tracer = trace.get_tracer("careops.workflows")
 
 TERMINAL_WORKFLOW_STATUSES = frozenset(
-    {"proposal_ready", "no_recovery_needed", "no_candidates", "infeasible", "cancelled"}
+    {
+        "proposal_ready",
+        "no_recovery_needed",
+        "no_candidates",
+        "infeasible",
+        "offer_drafted",
+        "offer_pending",
+        "response_received",
+        "approval_pending",
+        "all_offers_exhausted",
+        "cancelled",
+    }
 )
 
 _LOCK_GUARD = threading.Lock()

@@ -10,6 +10,7 @@ from app.api.v1.auth.dependencies import get_current_principal, require_roles
 from app.api.v1.common import PaginatedResponse, PaginationMeta
 from app.infrastructure.config import Settings, get_settings
 from app.observability.logging import correlation_id_ctx
+from app.schemas.offer import DispatchOfferRequest, OfferDetailResponse, OfferRead
 from app.schemas.workflow import (
     ShiftRecoveryStartRequest,
     WorkflowEventRead,
@@ -17,6 +18,7 @@ from app.schemas.workflow import (
     WorkflowTraceResponse,
 )
 from app.services.auth_service import AuthenticatedPrincipal
+from app.services.offer_service import OfferService
 from app.services.workflow_service import WorkflowService
 
 router = APIRouter(prefix="/workflows", tags=["workflows"])
@@ -135,4 +137,40 @@ def list_workflow_events(
     return PaginatedResponse[WorkflowEventRead](
         items=[WorkflowEventRead.model_validate(item) for item in items],
         pagination=PaginationMeta(total=total, limit=limit, offset=offset),
+    )
+
+
+@router.post(
+    "/{workflow_id}/offers",
+    response_model=OfferRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def dispatch_workflow_offer(
+    workflow_id: UUID,
+    payload: DispatchOfferRequest | None = None,
+    principal: AuthenticatedPrincipal = Depends(require_roles("admin", "coordinator")),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> OfferRead:
+    """Draft and dispatch a simulator-only offer to the top untried eligible candidate."""
+    return OfferService(db, settings=settings).dispatch_offer(
+        agency_id=principal.agency_id,
+        workflow_id=workflow_id,
+        payload=payload or DispatchOfferRequest(),
+        actor_id=f"user:{principal.user_id}",
+        correlation_id=correlation_id_ctx.get(),
+    )
+
+
+@router.get("/{workflow_id}/offers", response_model=list[OfferDetailResponse])
+def list_workflow_offers(
+    workflow_id: UUID,
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> list[OfferDetailResponse]:
+    """List simulated offers and caregiver replies for an agency workflow."""
+    return OfferService(db, settings=settings).list_workflow_offers(
+        agency_id=principal.agency_id,
+        workflow_id=workflow_id,
     )

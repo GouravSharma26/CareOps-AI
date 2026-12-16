@@ -26,6 +26,7 @@ def test_agent_registry_exposes_bounded_contracts() -> None:
         "caregiver_matching",
         "compliance",
         "scheduling_optimizer",
+        "communication",
     ]
     for contract in contracts:
         assert contract.version

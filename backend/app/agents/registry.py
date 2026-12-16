@@ -2,6 +2,7 @@
 
 from app.agents.base import AgentContract
 from app.agents.caregiver_matching import CaregiverMatchingAgent
+from app.agents.communication import CommunicationAgent
 from app.agents.compliance import ComplianceAgent
 from app.agents.scheduling_optimizer import SchedulingOptimizationAgent
 from app.agents.shift_monitor import ShiftMonitorAgent
@@ -11,6 +12,7 @@ REGISTERED_AGENTS: tuple[AgentContract, ...] = (
     CaregiverMatchingAgent.CONTRACT,
     ComplianceAgent.CONTRACT,
     SchedulingOptimizationAgent.CONTRACT,
+    CommunicationAgent.CONTRACT,
 )
 
 _BY_ID: dict[str, AgentContract] = {c.agent_id: c for c in REGISTERED_AGENTS}

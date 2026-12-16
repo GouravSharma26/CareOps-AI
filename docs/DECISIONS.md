@@ -182,3 +182,12 @@ Record significant decisions here. Each ADR should include: context, options, de
 **Date:** 2026-12-15
 
 Add future ADRs; do not silently change these decisions.
+
+## ADR-021: Simulator-Only Communication Agent, Fail-Closed Classification, and Human-Gated Approval (Milestone 5)
+- Date: 2026-12-15
+- Context: Milestone 5 adds simulated caregiver offer drafting and reply classification while preserving deterministic compliance, safe prompt-injection defense, and zero unapproved schedule mutations.
+- Decision:
+  - Enforce `channel IN ('simulator')` at both service (`SIMULATOR_MODE=true`) and PostgreSQL check-constraint levels in migration `0010` (`offers` & `caregiver_responses`), blocking real external SMS/email/voice dispatch unless explicitly authorized in a future milestone.
+  - Bound `CommunicationAgent` to eligible ranked candidates from the workflow's persisted `SchedulingRecommendation` (`selected` + `alternatives`, never unverified/ineligible caregivers), enforcing monotonic attempt limits (`max_offer_attempts` default `3`), `uq_offers_one_pending_per_workflow`, and `uq_offers_one_accepted_per_workflow`.
+  - Wrap untrusted simulated caregiver text in strict `[UNTRUSTED_CAREGIVER_REPLY_START]`/`[UNTRUSTED_CAREGIVER_REPLY_END]` delimiters, fail closed as `UNCLEAR` when prompt-injection patterns appear, block LLM `ACCEPT` classifications whenever deterministic guardrails detect conditional clauses, questions, or ambiguity, allow at most one malformed-JSON repair retry, and keep `ACCEPT` strictly in `workflow.status='approval_pending'` without mutating `shift_assignments` (Milestone 6).
+- Consequences: Prompt injections and partial availability replies cannot leak into confirmed assignments; concurrent response races and expired windows deterministically return `409 Conflict` under atomic `expected_version` updates.

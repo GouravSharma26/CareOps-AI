@@ -61,7 +61,9 @@ class WorkflowRun(UUIDPrimaryKeyMixin, TimestampMixin, VersionMixin, Base):
             "status IN ("
             "'received', 'inspecting', 'no_recovery_needed', 'matching', "
             "'validating', 'optimizing', 'proposal_ready', 'no_candidates', "
-            "'infeasible', 'failed_retryable', 'failed_final', 'escalated', 'cancelled'"
+            "'infeasible', 'offer_drafted', 'offer_pending', 'response_received', "
+            "'approval_pending', 'all_offers_exhausted', "
+            "'failed_retryable', 'failed_final', 'escalated', 'cancelled'"
             ")",
             name="workflows_status",
         ),

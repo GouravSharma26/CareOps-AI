@@ -48,11 +48,11 @@ Acceptance: unit compliance/solver tests, PostgreSQL `0005` integration tests, a
 - Migration `0008_add_workflow_runs_and_agent_traces` (`workflows`, `workflow_tasks`, `agent_executions`, `workflow_events`), `WorkflowService` idempotency + crash resumption, `POST /shifts/{id}/cancel` workflow integration (proposal-only, zero auto-assignments), and `/workflows/*` & `/agents/*` REST APIs.
 Acceptance: cancellation produces proposal and trace (unit + PostgreSQL integration verified).
 
-## Milestone 5 — Communication simulator
-- Offer drafting.
-- Simulated delivery and responses.
-- Acceptance/rejection/conditional/timeout handling.
-Acceptance: response scenarios pass.
+## Milestone 5 — Communication simulator (Completed)
+- Forward migration `0010_add_offers_and_caregiver_responses` (`offers`, `caregiver_responses`, extended `workflows.status`), simulator-only check constraint (`channel IN ('simulator')`), and workflow partial unique indexes (`uq_offers_one_pending_per_workflow`, `uq_offers_one_accepted_per_workflow`).
+- Bounded `CommunicationAgent` (`backend/app/agents/communication.py`) registered in `REGISTERED_AGENTS`, drafting privacy-safe timezone-aware offers and classifying untrusted replies (`ACCEPT | REJECT | CONDITIONAL | QUESTION | UNCLEAR`) with prompt-injection fail-closed handling, non-acceptance guardrails, and single malformed-JSON repair budget.
+- `OfferService`, `OfferRepository`, and REST endpoints (`/workflows/{id}/offers`, `/offers/{id}`, `/offers/{id}/simulate-response`, `/offers/{id}/expire`) handling candidate fallback, expiry auto-advance, bounded `max_offer_attempts`, concurrent double-response `409` protection, and `approval_pending` handoff without auto-confirming `ShiftAssignment`.
+Acceptance: all 5 reply intents, injection/conditional guardrails, expiry, fallback exhaustion, concurrent races, and cross-agency isolation tests pass on PostgreSQL.
 
 ## Milestone 6 — Human approval and assignment
 - Approval UI/API.
